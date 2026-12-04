@@ -190,7 +190,7 @@ pub struct RecurrenceOverride {
 /// The structural parts parsed from an RFC-5545 RRULE `pattern` string.
 ///
 /// Only the parts the engine consumes are retained: frequency, interval,
-/// `BYMONTHDAY` and `BYDAY`. End / start / amount are stored as separate
+/// `BYMONTHDAY`, `BYDAY`, `BYSETPOS` and `BYMONTH`. End / start / amount are stored as separate
 /// columns on [`Recurrence`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternParts {
@@ -203,6 +203,10 @@ pub struct PatternParts {
     pub by_monthday: Vec<i32>,
     /// Day-of-week selectors (e.g. first Monday, last Friday).
     pub by_weekday: Vec<ByDay>,
+    /// Positions within the period (`-1` = last).
+    pub by_setpos: Vec<i32>,
+    /// Months (`1..=12`) the rule is limited to.
+    pub by_month: Vec<u32>,
 }
 
 impl PatternParts {
@@ -254,6 +258,13 @@ impl PatternParts {
             interval: rrule.get_interval(),
             by_monthday,
             by_weekday,
+            by_setpos: rrule
+                .get_by_set_pos()
+                .iter()
+                .copied()
+                .filter(|p| *p != 0)
+                .collect(),
+            by_month: rrule.get_by_month().iter().map(|m| u32::from(*m)).collect(),
         })
     }
 }

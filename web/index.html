@@ -2183,12 +2183,67 @@ tr.quick-row .dateup .dateup-btn{width:1.35rem;height:1.35rem}
               <option value="weekly">Ogni settimana</option>
               <option value="monthly-day" selected>Ogni mese, stesso giorno</option>
               <option value="monthly-last">Ogni mese, ultimo giorno del mese</option>
+              <option value="monthly-bday3">Ogni mese, terz'ultimo giorno lavorativo del mese</option>
               <option value="monthly-weekday">Ogni mese, stesso giorno della settimana</option>
               <option value="yearly">Ogni anno</option>
+              <option value="custom">Personalizzata…</option>
             </select>
             <div class="form-text" id="rPatternHint" style="display:none" data-i18n="modal.rec.last_day_hint">Nei mesi con meno giorni questa data viene saltata: per addebitare sempre a fine mese scegli «Ogni mese, ultimo giorno del mese».</div>
           </div>
-          <div class="col-md-4">
+          <div class="col-12" id="rCustomBox" style="display:none">
+            <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:.8rem .85rem">
+              <div class="row g-3">
+                <div class="col-4 col-md-3">
+                  <label class="form-label fw-semibold" for="cInterval" data-i18n="rec.c.l_every">Ogni</label>
+                  <input type="number" class="form-control" id="cInterval" min="1" max="999" value="1">
+                </div>
+                <div class="col-8 col-md-4">
+                  <label class="form-label fw-semibold" for="cFreq" data-i18n="rec.c.l_unit">Unità</label>
+                  <select class="form-select" id="cFreq">
+                    <option value="DAILY" data-i18n="rec.c.u_day">giorni</option>
+                    <option value="WEEKLY" data-i18n="rec.c.u_week">settimane</option>
+                    <option value="MONTHLY" data-i18n="rec.c.u_month">mesi</option>
+                    <option value="YEARLY" data-i18n="rec.c.u_year">anni</option>
+                  </select>
+                </div>
+                <div class="col-md-5" id="cMonthBox">
+                  <label class="form-label fw-semibold" for="cMonth" data-i18n="rec.c.l_month">Nel mese di</label>
+                  <select class="form-select" id="cMonth"></select>
+                </div>
+                <div class="col-12" id="cWeekdaysBox">
+                  <div class="form-label fw-semibold" data-i18n="rec.c.l_weekdays">Nei giorni</div>
+                  <div class="chips" id="cWeekdays"></div>
+                </div>
+                <div class="col-md-6" id="cModeBox">
+                  <label class="form-label fw-semibold" for="cMode" data-i18n="rec.c.l_mode">Quando</label>
+                  <select class="form-select" id="cMode">
+                    <option value="day" data-i18n="rec.c.m_day">In giorni precisi del mese</option>
+                    <option value="weekday" data-i18n="rec.c.m_weekday">In un giorno della settimana</option>
+                    <option value="bday" data-i18n="rec.c.m_bday">In un giorno lavorativo</option>
+                  </select>
+                </div>
+                <div class="col-md-6" id="cNthBox">
+                  <label class="form-label fw-semibold" for="cNth" data-i18n="rec.c.l_which">Quale</label>
+                  <div class="d-flex gap-2">
+                    <select class="form-select" id="cNth"></select>
+                    <select class="form-select" id="cWeekday" aria-label="Giorno della settimana"></select>
+                  </div>
+                </div>
+                <div class="col-md-6" id="cPosBox">
+                  <label class="form-label fw-semibold" for="cPos" data-i18n="rec.c.l_which">Quale</label>
+                  <select class="form-select" id="cPos"></select>
+                  <div class="form-text" data-i18n="rec.c.bday_hint">Sabati, domeniche e festivi del tuo calendario non si contano.</div>
+                </div>
+                <div class="col-12" id="cDaysBox">
+                  <div class="form-label fw-semibold" data-i18n="rec.c.l_days">Giorni del mese (anche più di uno)</div>
+                  <div class="chips" id="cDays"></div>
+                  <div class="form-text" data-i18n="rec.c.days_hint">Se il mese non ha il giorno scelto, quella volta viene saltata.</div>
+                </div>
+                <div class="col-12 fw-semibold" id="cSummary" aria-live="polite" style="font-size:.88rem"></div>
+              </div>
+            </div>
+          </div>
+          <div class="col-md-4" id="rSkipBox">
             <label class="form-label fw-semibold" for="rSkip">Salta occorrenze</label>
             <input type="number" class="form-control" id="rSkip" min="0" value="0">
           </div>

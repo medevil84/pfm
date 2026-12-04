@@ -166,6 +166,8 @@ const S = {
    {key, empty, isToday, isFuture, saldoFine, entries:[…]} */
 let LED = [];
 let LED_OPENING = 0;
+/* Saldo a fine ciclo della carta quando la finestra mostrata non coincide col ciclo; altrimenti null. */
+let CARD_CYCLE_END = null;
 
 /* ---------- livello API ---------- */
 class ApiError extends Error {
@@ -680,8 +682,23 @@ function buildLed(from, to, opening, entries) {
 
 async function loadRegister() {
   const vis = visibleAccounts();
+  CARD_CYCLE_END = null;
   if (!vis.length) { LED = []; return; }
   const {from, to} = registerRange();
+  /* Nella vista "attorno a una data" la finestra non coincide col ciclo della carta:
+     il saldo di fine ciclo va calcolato sul ciclo intero. */
+  const card = cardOf(S.accountId);
+  let cycleEnd = null;
+  if (card && S.period === 'around') {
+    const c = cardMonthBounds(S.month, card);
+    cycleEnd = (await fetchLed(c.first, c.last)).at(-1)?.saldoFine ?? null;
+  }
+  LED = await fetchLed(from, to);
+  CARD_CYCLE_END = cycleEnd;
+}
+
+async function fetchLed(from, to) {
+  const vis = visibleAccounts();
   const targets = S.accountId === 'all'
     ? vis.filter(a => a.kind !== 'virtual').map(a => a.id)
     : [S.accountId];
@@ -710,7 +727,9 @@ async function loadRegister() {
      forecast antecedente a `from` confluisce quindi nell'apertura invece che
      tra le righe visualizzate, che restano limitate al periodo richiesto. */
   const forecastFrom = addDays(TODAY, 1);
-  const forecast = forecastFrom <= to ? await loadForecast(targets, forecastFrom, to) : [];
+  /* Per una carta le previsioni servono comunque all'apertura, anche se nascoste. */
+  const card = cardOf(S.accountId);
+  const forecast = forecastFrom <= to ? await loadForecast(targets, forecastFrom, to, !!card) : [];
   const seen = new Set(entries.filter(e => e.recId).map(e => `${e.recId}|${e.date}|${e.acct}`));
   for (const f of forecast) {
     if (seen.has(`${f.recId}|${f.date}|${f.acct}`)) continue;
@@ -720,12 +739,15 @@ async function loadRegister() {
          backend somma già tutte le transazioni reali con date < from,
          quindi qui sommerei l'importo una seconda volta. Solo le
          occorrenze ancora stimate mancano da quel calcolo. */
-      if (!f.override && !f.settle) opening += f.cents;
+      /* Sulla carta anche la chiusura prevista entra nell'apertura: azzera il ciclo
+         precedente, che altrimenti peserebbe su quello mostrato. */
+      if (f.settle ? card : !f.override) opening += f.cents;
       continue;
     }
+    if (!S.showFuture) continue;
     entries.push(f);
   }
-  LED = buildLed(from, to, opening, entries);
+  return buildLed(from, to, opening, entries);
 }
 
 /* ---------- finestra dei giorni mostrati ---------- */
@@ -870,7 +892,7 @@ function renderKPIs() {
   const meseBreve = MONTHS()[Number(k2.slice(5, 7)) - 1];
   const futuro = last > TODAY;
   const saldoOggi = a && a.kind === 'card' && S.bal[a.id]?.cardOut != null ? -S.bal[a.id].cardOut : balanceAt(TODAY);
-  const saldoFineMese = balanceAt(last);
+  const saldoFineMese = CARD_CYCLE_END ?? balanceAt(last);
 
   let html = `
     <div class="kpi k-wide">
@@ -899,8 +921,9 @@ function renderKPIs() {
         <div class="k-s">${a.rate_pct_bps ? t('kpi.rate_sub') : t('kpi.set_rate')}</div>
       </div>`;
   } else if (a && a.kind === 'card') {
-    /* Saldo del ciclo (senza chiusura calcolata) e non addebitato del server: vale il più alto, così il massimale segue sempre le spese inserite. */
-    const esposizione = Math.max(Math.abs(Math.min(0, saldoFineMese)), last >= TODAY ? cardUsed(a, 0) : 0);
+    /* Saldo del ciclo (senza chiusura calcolata) e non addebitato del server: vale il più alto, così il massimale segue
+       sempre le spese inserite. Il non addebitato riguarda solo il ciclo in corso, non quelli futuri. */
+    const esposizione = Math.max(Math.abs(Math.min(0, saldoFineMese)), first <= TODAY && last >= TODAY ? cardUsed(a, 0) : 0);
     const mass = (a.limit_cents || 0) * nMesi;
     const pct = mass ? Math.round(esposizione / mass * 100) : 0;
     const cls = pct > 85 ? 'over' : pct > 60 ? 'warn' : 'good';
@@ -3267,13 +3290,10 @@ function resetStatsFilters() {
    ============================================================ */
 const PATTERN_LABEL = p => {
   if (!p) return '—';
-  const s = String(p).toUpperCase();
-  if (s.includes('FREQ=DAILY')) return t('rec.pattern.daily');
-  if (s.includes('FREQ=WEEKLY')) return t('rec.pattern.weekly');
-  if (s.includes('FREQ=YEARLY')) return t('rec.pattern.yearly');
-  if (s.includes('BYMONTHDAY=-1')) return t('rec.pattern.monthly_last');
-  if (s.includes('BYDAY')) return t('rec.pattern.monthly_weekday');
-  return t('rec.pattern.monthly_day');
+  const {kind, skip} = patternToForm(p);
+  const key = {daily: 'daily', weekly: 'weekly', yearly: 'yearly', 'monthly-last': 'monthly_last', 'monthly-bday3': 'monthly_bday3',
+    'monthly-weekday': 'monthly_weekday', 'monthly-day': 'monthly_day'}[kind];
+  return key && !skip ? t(`rec.pattern.${key}`) : esc(describePattern(p));
 };
 const WEEKEND_LABEL = {create: 'rec.weekend.create', skip: 'rec.weekend.skip', friday: 'modal.rec.weekend_friday', monday: 'modal.rec.weekend_monday'};
 
@@ -5101,35 +5121,163 @@ async function runImport() {
    ============================================================ */
 let recEditing = null, recMode = 'fixed';
 
+const BDAYS = 'MO,TU,WE,TH,FR';
+const RR_DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+
 function patternFromForm() {
   const p = document.getElementById('rPattern').value;
   const skip = Math.max(0, Number(document.getElementById('rSkip').value) || 0);
   const interval = 1 + skip;
   const first = document.getElementById('rFirst').value || TODAY;
   const d = fromISO(first);
+  if (p === 'custom') return buildCustomPattern(customFromForm(), first);
   if (p === 'daily') return `FREQ=DAILY;INTERVAL=${interval}`;
   if (p === 'weekly') return `FREQ=WEEKLY;INTERVAL=${interval}`;
   if (p === 'yearly') return `FREQ=YEARLY;INTERVAL=${interval}`;
+  if (p === 'monthly-bday3') return `FREQ=MONTHLY;INTERVAL=${interval};BYDAY=${BDAYS};BYSETPOS=-3`;
   if (p === 'monthly-last') return `FREQ=MONTHLY;INTERVAL=${interval};BYMONTHDAY=-1`;
   if (p === 'monthly-weekday') {
     const nth = Math.ceil(d.getDate() / 7);
-    const days = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-    return `FREQ=MONTHLY;INTERVAL=${interval};BYDAY=${nth}${days[d.getDay()]}`;
+    return `FREQ=MONTHLY;INTERVAL=${interval};BYDAY=${nth}${RR_DAYS[d.getDay()]}`;
   }
   return `FREQ=MONTHLY;INTERVAL=${interval};BYMONTHDAY=${d.getDate()}`;
 }
 
-function patternToForm(pattern) {
-  const s = String(pattern || '').toUpperCase();
-  const m = s.match(/INTERVAL=(\d+)/);
-  const interval = m ? Number(m[1]) : 1;
-  let kind = 'monthly-day';
-  if (s.includes('FREQ=DAILY')) kind = 'daily';
-  else if (s.includes('FREQ=WEEKLY')) kind = 'weekly';
-  else if (s.includes('FREQ=YEARLY')) kind = 'yearly';
-  else if (s.includes('BYMONTHDAY=-1')) kind = 'monthly-last';
-  else if (s.includes('BYDAY')) kind = 'monthly-weekday';
-  return {kind, skip: Math.max(0, interval - 1)};
+/* Scompone una regola RRULE nelle scelte del modulo "Personalizzata".
+   `mode`: 'day' (giorni del mese), 'weekday' (n-esimo giorno della settimana),
+   'bday' (n-esimo giorno lavorativo), '' (nessuna: vale la prima occorrenza). */
+function parsePattern(pattern) {
+  const f = {};
+  String(pattern || '').toUpperCase().split(';').forEach(x => { const [k, v] = x.split('='); if (v) f[k.trim()] = v.trim(); });
+  const list = v => (v ? v.split(',') : []);
+  const byday = list(f.BYDAY);
+  const c = {freq: f.FREQ || 'MONTHLY', interval: Math.max(1, Number(f.INTERVAL) || 1), weekdays: [], days: [], mode: '',
+    nth: 1, weekday: 1, pos: 1, month: Number(list(f.BYMONTH)[0]) || 0};
+  if (c.freq === 'WEEKLY') c.weekdays = byday.map(x => RR_DAYS.indexOf(x.slice(-2))).filter(i => i >= 0);
+  else if (f.BYSETPOS && [...byday].sort().join() === BDAYS.split(',').sort().join()) { c.mode = 'bday'; c.pos = Number(list(f.BYSETPOS)[0]) || 1; }
+  else if (byday.length) { c.mode = 'weekday'; c.nth = parseInt(byday[0], 10) || 1; c.weekday = Math.max(0, RR_DAYS.indexOf(byday[0].slice(-2))); }
+  else if (f.BYMONTHDAY) { c.mode = 'day'; c.days = list(f.BYMONTHDAY).map(Number); }
+  return c;
+}
+
+function buildCustomPattern(c, first) {
+  const d = fromISO(first);
+  let s = `FREQ=${c.freq};INTERVAL=${c.interval}`;
+  if (c.freq === 'WEEKLY') {
+    const wd = c.weekdays.length ? WEEK_ORDER.filter(i => c.weekdays.includes(i)) : [d.getDay()];
+    return `${s};BYDAY=${wd.map(i => RR_DAYS[i]).join(',')}`;
+  }
+  if (c.freq === 'DAILY') return s;
+  if (c.freq === 'YEARLY') s += `;BYMONTH=${c.month || d.getMonth() + 1}`;
+  if (c.mode === 'bday') return `${s};BYDAY=${BDAYS};BYSETPOS=${c.pos}`;
+  if (c.mode === 'weekday') return `${s};BYDAY=${c.nth}${RR_DAYS[c.weekday]}`;
+  return `${s};BYMONTHDAY=${(c.days.length ? c.days : [d.getDate()]).join(',')}`;
+}
+
+/* Con `first` una regola che il menu non saprebbe ricostruire identica dalla prima
+   occorrenza (es. giorno 15 con inizio il 3) si apre come personalizzata. */
+function patternToForm(pattern, first) {
+  const c = parsePattern(pattern);
+  const d = first ? fromISO(first) : null;
+  let kind = 'custom';
+  if (c.freq === 'DAILY') kind = 'daily';
+  else if (c.freq === 'WEEKLY') { if (!c.weekdays.length) kind = 'weekly'; }
+  else if (c.freq === 'YEARLY') { if (!c.mode && !c.month) kind = 'yearly'; }
+  else if (c.month) kind = 'custom';
+  else if (c.mode === 'bday') { if (c.pos === -3) kind = 'monthly-bday3'; }
+  else if (c.mode === 'weekday') {
+    if (!d || (c.nth === Math.ceil(d.getDate() / 7) && c.weekday === d.getDay())) kind = 'monthly-weekday';
+  } else if (!c.mode) kind = 'monthly-day';
+  else if (c.days.length === 1) {
+    if (c.days[0] === -1) kind = 'monthly-last';
+    else if (c.days[0] > 0 && (!d || c.days[0] === d.getDate())) kind = 'monthly-day';
+  }
+  return {kind, skip: c.interval - 1};
+}
+
+const weekdayLabel = i => t(`dowlong.${i}`);
+const bposLabel = p => (p === -1 ? t('rec.c.last') : p === -2 ? t('rec.c.last2') : p === -3 ? t('rec.c.last3')
+  : p < 0 ? t('rec.c.from_end', {n: -p}) : t('rec.c.nth', {n: p}));
+const dayLabel = n => (n > 0 ? String(n) : t('rec.c.day_end', {pos: bposLabel(n)}));
+
+/* Descrizione leggibile di una regola personalizzata. */
+function describePattern(pattern) {
+  const c = parsePattern(pattern);
+  const unit = {DAILY: 'day', WEEKLY: 'week', MONTHLY: 'month', YEARLY: 'year'}[c.freq] || 'month';
+  let s = c.interval === 1 ? t(`rec.c.every_${unit}`) : t(`rec.c.every_n_${unit}`, {n: c.interval});
+  if (c.month) s += `, ${MONTHS()[c.month - 1]}`;
+  if (c.weekdays.length) s += `: ${WEEK_ORDER.filter(i => c.weekdays.includes(i)).map(weekdayLabel).join(', ')}`;
+  else if (c.mode === 'bday') s += `: ${t('rec.c.d_bday', {pos: bposLabel(c.pos)})}`;
+  else if (c.mode === 'weekday') s += `: ${bposLabel(c.nth)} ${weekdayLabel(c.weekday)}`;
+  else if (c.mode === 'day') s += `: ${t('rec.c.d_days', {days: c.days.map(dayLabel).join(', ')})}`;
+  return s;
+}
+
+/* ---------- pannello "Personalizzata" ---------- */
+let recCustom = parsePattern('');
+
+function customFromForm() {
+  const v = id => document.getElementById(id).value;
+  return {...recCustom,
+    freq: v('cFreq'),
+    interval: Math.min(999, Math.max(1, Math.floor(Number(v('cInterval'))) || 1)),
+    mode: v('cMode'),
+    nth: Number(v('cNth')),
+    weekday: Number(v('cWeekday')),
+    pos: Number(v('cPos')),
+    month: v('cFreq') === 'YEARLY' ? Number(v('cMonth')) : v('cFreq') === 'MONTHLY' ? 0 : recCustom.month};
+}
+
+function fillCustom(pattern, first) {
+  const d = fromISO(first);
+  recCustom = parsePattern(pattern);
+  const c = recCustom;
+  if (!c.weekdays.length) c.weekdays = [d.getDay()];
+  if (!c.days.length) c.days = [d.getDate()];
+  if (!c.mode) c.mode = 'day';
+  if (!c.month) c.month = d.getMonth() + 1;
+  const set = (id, val) => { document.getElementById(id).value = String(val); };
+  const opts = (id, pairs) => { document.getElementById(id).innerHTML = pairs.map(([val, lab]) => `<option value="${val}">${esc(lab)}</option>`).join(''); };
+  opts('cNth', [1, 2, 3, 4, 5, -1, -2, -3].map(n => [n, bposLabel(n)]));
+  opts('cPos', [...Array.from({length: 15}, (_, i) => i + 1), ...Array.from({length: 15}, (_, i) => -i - 1)].map(n => [n, bposLabel(n)]));
+  opts('cWeekday', WEEK_ORDER.map(i => [i, weekdayLabel(i)]));
+  opts('cMonth', MONTHS().map((m, i) => [i + 1, m]));
+  set('cFreq', c.freq); set('cInterval', c.interval); set('cMode', c.mode);
+  set('cNth', c.nth); set('cWeekday', c.weekday); set('cPos', c.pos); set('cMonth', c.month);
+  paintCustom();
+}
+
+function paintCustom() {
+  const show = (id, on) => { document.getElementById(id).style.display = on ? '' : 'none'; };
+  const custom = document.getElementById('rPattern').value === 'custom';
+  show('rCustomBox', custom);
+  show('rSkipBox', !custom);
+  if (!custom) return;
+  const c = customFromForm();
+  const byMonth = c.freq === 'MONTHLY' || c.freq === 'YEARLY';
+  show('cWeekdaysBox', c.freq === 'WEEKLY');
+  show('cMonthBox', c.freq === 'YEARLY');
+  show('cModeBox', byMonth);
+  show('cDaysBox', byMonth && c.mode === 'day');
+  show('cNthBox', byMonth && c.mode === 'weekday');
+  show('cPosBox', byMonth && c.mode === 'bday');
+  const chip = (val, lab, on) => `<button type="button" class="chip ${on ? 'is-on' : ''}" aria-pressed="${on}" data-v="${val}">${esc(lab)}</button>`;
+  document.getElementById('cWeekdays').innerHTML = WEEK_ORDER.map(i => chip(i, DOW()[i], c.weekdays.includes(i))).join('');
+  document.getElementById('cDays').innerHTML = [...Array.from({length: 31}, (_, i) => i + 1), -3, -2, -1]
+    .map(n => chip(n, n > 0 ? String(n) : bposLabel(n), c.days.includes(n))).join('');
+  document.getElementById('cSummary').textContent = describePattern(patternFromForm());
+}
+
+/* Accende o spegne una voce; almeno una deve restare scelta. */
+function toggleCustom(key, e) {
+  const b = e.target.closest('[data-v]');
+  if (!b) return;
+  const v = Number(b.dataset.v), cur = recCustom[key];
+  const next = cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v];
+  if (!next.length) return;
+  recCustom[key] = key === 'days' ? next.sort((a, z) => (a > 0) === (z > 0) ? a - z : z - a) : next;
+  paintCustom();
 }
 
 /* Dal 29 in poi la data manca in alcuni mesi: la ricorrenza li salta. Avviso l'utente e indico
@@ -5166,7 +5314,7 @@ function openRecModal(id = null) {
     set('rAcct', r.account_id);
     set('rWeekend', r.weekend || 'create');
     set('rFirst', r.first_date);
-    const pf = patternToForm(r.pattern);
+    const pf = patternToForm(r.pattern, r.first_date);
     set('rPattern', pf.kind);
     set('rSkip', pf.skip);
     set('rEndType', r.end_type || 'never');
@@ -5195,6 +5343,7 @@ function openRecModal(id = null) {
   syncRecEnd();
   syncRecMode();
   syncRecApply();
+  fillCustom(r ? r.pattern : '', r ? r.first_date : TODAY);
   syncPatternHint();
   updateRecPreview();
   openModal('recModal');
@@ -6290,6 +6439,14 @@ function bindEvents() {
   on('rAcct', 'change', syncRecTransfer);
   ['rFirst', 'rPattern', 'rWeekend', 'rSkip'].forEach(id => on(id, 'change', updateRecPreview));
   ['rFirst', 'rPattern'].forEach(id => on(id, 'change', syncPatternHint));
+  on('rPattern', 'change', () => {
+    if (document.getElementById('rPattern').value !== 'custom') { paintCustom(); return; }
+    /* Nuova regola: si parte dal giorno della prima occorrenza scelta. */
+    fillCustom(recEditing ? (S.recurrences.find(x => x.id === recEditing)?.pattern || '') : '', document.getElementById('rFirst').value || TODAY);
+  });
+  ['cFreq', 'cInterval', 'cMode', 'cNth', 'cWeekday', 'cPos', 'cMonth'].forEach(id => on(id, 'change', paintCustom));
+  on('cWeekdays', 'click', e => toggleCustom('weekdays', e));
+  on('cDays', 'click', e => toggleCustom('days', e));
   on('saveRec', 'click', saveRecurrence);
   document.querySelector('th[data-recsort]')?.closest('thead')?.addEventListener('click', e => {
     const th = e.target.closest('th[data-recsort]');

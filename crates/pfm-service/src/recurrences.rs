@@ -327,6 +327,8 @@ impl RecurrenceService {
             interval: parts.interval,
             by_monthday: parts.by_monthday,
             by_weekday: parts.by_weekday,
+            by_setpos: parts.by_setpos,
+            by_month: parts.by_month,
             weekend_policy: rec.weekend,
             first_date: rec.first_date,
             end: rec.end_spec(),

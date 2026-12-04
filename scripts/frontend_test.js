@@ -59,7 +59,7 @@ const path = require('path');
 const appPath = path.join(__dirname, '..', 'web', 'app.js');
 const src = require('fs').readFileSync(appPath, 'utf8');
 // Esporto lo scope per poter esercitare le funzioni pure.
-const fn = new Function('module', src + '\nmodule.exports={parseAmount,parsePct,buildLed,periodRange,statsRange,prevRange,computeWindow,visibleDays,S,LED_OPENING,money,fmtDate,fmtDayLong,patternFromForm,patternToForm,ruleDescription,splitCSV,looksLikeDate,addDays,iso,fromISO,rowToEntry,t,addMonths,periodKeys,monthLabelText,setLed:d=>{LED=d;}};');
+const fn = new Function('module', src + '\nmodule.exports={parseAmount,parsePct,buildLed,periodRange,statsRange,prevRange,computeWindow,visibleDays,S,LED_OPENING,money,fmtDate,fmtDayLong,patternFromForm,patternToForm,parsePattern,buildCustomPattern,ruleDescription,splitCSV,looksLikeDate,addDays,iso,fromISO,rowToEntry,t,addMonths,periodKeys,monthLabelText,setLed:d=>{LED=d;}};');
 const m = {exports:{}};
 fn(m);
 const A = m.exports;
@@ -117,6 +117,17 @@ eq(A.fmtDate('2026-09-08'), '08/09/2026', 'fmtDate formato italiano');
 eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=5'), {kind:'monthly-day', skip:0}, 'patternToForm mensile');
 eq(A.patternToForm('FREQ=WEEKLY;INTERVAL=3'), {kind:'weekly', skip:2}, 'patternToForm salti -> intervallo');
 eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=1;BYDAY=2TU'), {kind:'monthly-weekday', skip:0}, 'patternToForm giorno della settimana');
+eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-3'), {kind:'monthly-bday3', skip:1}, 'patternToForm terzultimo lavorativo');
+eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15', '2026-01-03').kind, 'custom', 'giorno diverso dalla prima occorrenza -> personalizzata');
+eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15', '2026-01-15').kind, 'monthly-day', 'giorno uguale alla prima occorrenza');
+eq(A.patternToForm('FREQ=YEARLY;INTERVAL=1', '2026-01-15').kind, 'yearly', 'annuale semplice');
+['FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH', 'FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=5,20,-1', 'FREQ=MONTHLY;INTERVAL=3;BYDAY=-1FR',
+ 'FREQ=MONTHLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=2', 'FREQ=YEARLY;INTERVAL=1;BYMONTH=6;BYMONTHDAY=16',
+ 'FREQ=YEARLY;INTERVAL=2;BYMONTH=11;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-3'].forEach(p => {
+  eq(A.buildCustomPattern(A.parsePattern(p), '2026-01-03'), p, 'personalizzata andata e ritorno ' + p);
+  eq(A.patternToForm(p, '2026-01-03').kind, 'custom', 'si riapre come personalizzata ' + p);
+});
+eq(A.patternToForm('FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=-1'), {kind:'monthly-last', skip:0}, 'patternToForm ultimo');
 eq(A.patternToForm(''), {kind:'monthly-day', skip:0}, 'patternToForm valore assente');
 
 /* --- CSV --- */

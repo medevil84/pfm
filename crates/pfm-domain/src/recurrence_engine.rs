@@ -5,7 +5,7 @@
 //! dependencies.
 
 use crate::calendar::HolidayCalendar;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Duration, Month, Months, NaiveDate, TimeZone, Weekday};
 use rrule::{Frequency as RRuleFrequency, NWeekday, RRule, RRuleSet, Tz};
 
 /// The frequency of a recurrence.
@@ -136,6 +136,12 @@ pub struct RecurrenceSpec {
     /// Day-of-week rules (e.g. first Monday, last Friday). Empty means "use
     /// the start date's weekday" for weekly frequency.
     pub by_weekday: Vec<ByDay>,
+    /// Positions kept within each period's candidate dates (`-1` = last). With
+    /// `by_weekday` = Monday..Friday on a monthly (or single-month yearly) rule
+    /// they count *business days*: the calendar's holidays are excluded too.
+    pub by_setpos: Vec<i32>,
+    /// Months (`1..=12`) the rule is limited to. Empty means every month.
+    pub by_month: Vec<u32>,
     /// How to handle occurrences that land on a weekend.
     pub weekend_policy: WeekendPolicy,
     /// The first date of the recurrence (DTSTART).
@@ -180,6 +186,10 @@ pub fn generate_occurrences_in(
         return Vec::new();
     }
 
+    if let Some(raw) = business_day_dates(spec, to, calendar) {
+        return finish(spec, raw, from, to, calendar);
+    }
+
     let dt_start = date_to_dt(spec.first_date);
     // The policy moves a raw date by a few days (a weekend plus adjacent
     // holidays, e.g. Christmas), so the raw window is widened by `SHIFT_MARGIN`
@@ -212,6 +222,19 @@ pub fn generate_occurrences_in(
         rrule = rrule.by_weekday(nwds);
     }
 
+    if !spec.by_setpos.is_empty() {
+        rrule = rrule.by_set_pos(spec.by_setpos.clone());
+    }
+
+    if !spec.by_month.is_empty() {
+        let months: Vec<Month> = spec
+            .by_month
+            .iter()
+            .filter_map(|m| u8::try_from(*m).ok().and_then(|m| Month::try_from(m).ok()))
+            .collect();
+        rrule = rrule.by_month(&months);
+    }
+
     match &spec.end {
         EndSpec::Never => {}
         EndSpec::Until(date) => {
@@ -237,6 +260,90 @@ pub fn generate_occurrences_in(
         .map(|dt| dt.naive_utc().date())
         .collect();
 
+    finish(spec, raw_dates, from, to, calendar)
+}
+
+/// The raw dates (up to `to`) of a "nth business day of the month" rule, or
+/// `None` when `spec` is not one. See [`RecurrenceSpec::by_setpos`].
+fn business_day_dates(
+    spec: &RecurrenceSpec,
+    to: NaiveDate,
+    calendar: &HolidayCalendar,
+) -> Option<Vec<NaiveDate>> {
+    let is_workweek = spec.by_weekday.len() == 5
+        && spec.by_weekday.iter().all(|b| b.ordinal.is_none())
+        && [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+        ]
+        .iter()
+        .all(|w| spec.by_weekday.iter().any(|b| b.weekday == *w));
+    if spec.by_setpos.is_empty() || !spec.by_monthday.is_empty() || !is_workweek {
+        return None;
+    }
+    let interval = u32::from(spec.interval.max(1));
+    let (mut month, step) = match spec.frequency {
+        Frequency::Monthly => (spec.first_date.with_day(1)?, interval),
+        Frequency::Yearly if spec.by_month.len() == 1 => (
+            NaiveDate::from_ymd_opt(spec.first_date.year(), spec.by_month[0], 1)?,
+            interval * 12,
+        ),
+        _ => return None,
+    };
+
+    let horizon = to + Duration::days(SHIFT_MARGIN_DAYS);
+    let last = match spec.end {
+        EndSpec::Until(d) => d.min(horizon),
+        _ => horizon,
+    };
+    let max = match spec.end {
+        EndSpec::Count(n) => n as usize,
+        _ => usize::MAX,
+    };
+    let mut out = Vec::new();
+    while month <= last && out.len() < max {
+        let next = month.checked_add_months(Months::new(1))?;
+        if spec.by_month.is_empty() || spec.by_month.contains(&month.month()) {
+            let days: Vec<NaiveDate> = month
+                .iter_days()
+                .take_while(|d| *d < next)
+                .filter(|d| !calendar.is_non_business_day(*d))
+                .collect();
+            let mut picked: Vec<NaiveDate> = spec
+                .by_setpos
+                .iter()
+                .filter_map(|p| {
+                    let n = p.unsigned_abs() as usize;
+                    let idx = if *p > 0 {
+                        n - 1
+                    } else {
+                        days.len().checked_sub(n)?
+                    };
+                    days.get(idx).copied()
+                })
+                .filter(|d| *d >= spec.first_date && *d <= last)
+                .collect();
+            picked.sort();
+            picked.dedup();
+            out.extend(picked);
+        }
+        month = month.checked_add_months(Months::new(step))?;
+    }
+    out.truncate(max);
+    Some(out)
+}
+
+/// Apply the weekend policy, the exact window and the amounts to raw dates.
+fn finish(
+    spec: &RecurrenceSpec,
+    raw_dates: Vec<NaiveDate>,
+    from: NaiveDate,
+    to: NaiveDate,
+    calendar: &HolidayCalendar,
+) -> Vec<Occurrence> {
     let shifted = apply_weekend_policy(raw_dates, spec.weekend_policy, calendar);
 
     let deduped: Vec<NaiveDate> = {
@@ -371,6 +478,8 @@ mod tests {
             interval,
             by_monthday: Vec::new(),
             by_weekday: Vec::new(),
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: policy,
             first_date,
             end,
@@ -499,6 +608,8 @@ mod tests {
             interval: 1,
             by_monthday: vec![27],
             by_weekday: vec![],
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Friday,
             first_date: first,
             end: EndSpec::Never,
@@ -516,6 +627,148 @@ mod tests {
         );
     }
 
+    fn pattern_dates(
+        pattern: &str,
+        first: &str,
+        end: EndSpec,
+        from: &str,
+        to: &str,
+    ) -> Vec<String> {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let p = crate::PatternParts::from_rrule(pattern).unwrap();
+        let spec = RecurrenceSpec {
+            frequency: p.frequency,
+            interval: p.interval,
+            by_monthday: p.by_monthday,
+            by_weekday: p.by_weekday,
+            by_setpos: p.by_setpos,
+            by_month: p.by_month,
+            weekend_policy: WeekendPolicy::Create,
+            first_date: d(first),
+            end,
+            amount: AmountMode::Fixed { amount_cents: 1 },
+        };
+        let cal = crate::calendar::fixtures::italy();
+        generate_occurrences_in(&spec, d(from), d(to), &cal)
+            .into_iter()
+            .map(|o| o.date.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn third_to_last_business_day_skips_weekends_and_holidays() {
+        let p = "FREQ=MONTHLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-3";
+        assert_eq!(
+            pattern_dates(p, "2025-12-01", EndSpec::Never, "2025-12-01", "2026-05-31"),
+            [
+                "2025-12-29",
+                "2026-01-28",
+                "2026-02-25",
+                "2026-03-27",
+                "2026-04-28",
+                "2026-05-27"
+            ]
+        );
+        // Dec 2028: 29 Fri, 28, 27 (25 and 26 are holidays, below them).
+        assert_eq!(
+            pattern_dates(p, "2025-12-01", EndSpec::Never, "2028-12-01", "2028-12-31"),
+            ["2028-12-27"]
+        );
+        // 4th from the end of Dec 2028: 29, 28, 27, then 26 and 25 are holidays.
+        assert_eq!(
+            pattern_dates(
+                "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-4",
+                "2028-12-01",
+                EndSpec::Never,
+                "2028-12-01",
+                "2028-12-31"
+            ),
+            ["2028-12-22"]
+        );
+        // First business day of January skips New Year's Day.
+        assert_eq!(
+            pattern_dates(
+                "FREQ=YEARLY;BYMONTH=1;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1",
+                "2026-01-01",
+                EndSpec::Never,
+                "2026-01-01",
+                "2027-12-31"
+            ),
+            ["2026-01-02", "2027-01-04"]
+        );
+        // Count includes occurrences before the window; until is inclusive;
+        // interval and start date are honoured.
+        assert_eq!(
+            pattern_dates(
+                p,
+                "2025-12-30",
+                EndSpec::Count(2),
+                "2026-02-01",
+                "2026-12-31"
+            ),
+            ["2026-02-25"]
+        );
+        let until = EndSpec::Until(NaiveDate::from_ymd_opt(2026, 1, 28).unwrap());
+        assert_eq!(
+            pattern_dates(p, "2026-01-01", until, "2026-01-01", "2026-12-31"),
+            ["2026-01-28"]
+        );
+        assert_eq!(
+            pattern_dates(
+                "FREQ=MONTHLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-3",
+                "2026-01-31",
+                EndSpec::Never,
+                "2026-01-01",
+                "2026-05-31"
+            ),
+            ["2026-03-27", "2026-05-27"]
+        );
+    }
+
+    #[test]
+    fn custom_patterns() {
+        assert_eq!(
+            pattern_dates(
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH",
+                "2026-01-05",
+                EndSpec::Never,
+                "2026-01-01",
+                "2026-01-31"
+            ),
+            ["2026-01-05", "2026-01-08", "2026-01-19", "2026-01-22"]
+        );
+        assert_eq!(
+            pattern_dates(
+                "FREQ=MONTHLY;BYMONTHDAY=5,20,-1",
+                "2026-02-01",
+                EndSpec::Never,
+                "2026-02-01",
+                "2026-02-28"
+            ),
+            ["2026-02-05", "2026-02-20", "2026-02-28"]
+        );
+        assert_eq!(
+            pattern_dates(
+                "FREQ=YEARLY;INTERVAL=1;BYMONTH=6;BYMONTHDAY=16",
+                "2026-01-01",
+                EndSpec::Never,
+                "2026-01-01",
+                "2027-12-31"
+            ),
+            ["2026-06-16", "2027-06-16"]
+        );
+        assert_eq!(
+            pattern_dates(
+                "FREQ=YEARLY;INTERVAL=1;BYMONTH=11;BYDAY=-1FR",
+                "2026-01-01",
+                EndSpec::Never,
+                "2026-01-01",
+                "2026-12-31"
+            ),
+            ["2026-11-27"]
+        );
+    }
+
     #[test]
     fn last_day_of_month_rule_covers_short_months() {
         let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
@@ -527,6 +780,8 @@ mod tests {
             interval: 1,
             by_monthday: by,
             by_weekday: vec![],
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: first,
             end: EndSpec::Never,
@@ -571,6 +826,8 @@ mod tests {
             interval: 1,
             by_monthday: vec![27],
             by_weekday: vec![],
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: policy,
             first_date: d(2026, 12, 1),
             end: EndSpec::Never,
@@ -749,6 +1006,8 @@ mod tests {
             interval: 1,
             by_monthday: Vec::new(),
             by_weekday: Vec::new(),
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-01-04"),
             end: EndSpec::Never,
@@ -785,6 +1044,8 @@ mod tests {
             interval: 1,
             by_monthday: Vec::new(),
             by_weekday: Vec::new(),
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-01-01"),
             end: EndSpec::Never,
@@ -813,6 +1074,8 @@ mod tests {
             interval: 1,
             by_monthday: Vec::new(),
             by_weekday: Vec::new(),
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-01-01"),
             end: EndSpec::Never,
@@ -859,6 +1122,8 @@ mod tests {
                 ordinal: Some(1),
                 weekday: Weekday::Mon,
             }],
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-01-01"),
             end: EndSpec::Never,
@@ -889,6 +1154,8 @@ mod tests {
                 ordinal: Some(-1),
                 weekday: Weekday::Fri,
             }],
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-01-01"),
             end: EndSpec::Never,
@@ -933,6 +1200,8 @@ mod tests {
             interval: 1,
             by_monthday: Vec::new(),
             by_weekday: Vec::new(),
+            by_setpos: Vec::new(),
+            by_month: Vec::new(),
             weekend_policy: WeekendPolicy::Create,
             first_date: date("2024-02-29"),
             end: EndSpec::Never,
@@ -974,6 +1243,8 @@ mod tests {
                 interval,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: policy,
                 first_date,
                 end: EndSpec::Never,
@@ -1011,6 +1282,8 @@ mod tests {
                 interval: 1,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Skip,
                 first_date,
                 end: EndSpec::Never,
@@ -1037,6 +1310,8 @@ mod tests {
                 interval: 1,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Friday,
                 first_date,
                 end: EndSpec::Never,
@@ -1063,6 +1338,8 @@ mod tests {
                 interval: 1,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Monday,
                 first_date,
                 end: EndSpec::Never,
@@ -1090,6 +1367,8 @@ mod tests {
                 interval: 1,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Create,
                 first_date,
                 end: EndSpec::Count(count),
@@ -1117,6 +1396,8 @@ mod tests {
                 interval: 1,
                 by_monthday: Vec::new(),
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Create,
                 first_date,
                 end: EndSpec::Until(until_date),
@@ -1141,6 +1422,8 @@ mod tests {
                 interval: 1,
                 by_monthday: vec![31],
                 by_weekday: Vec::new(),
+                by_setpos: Vec::new(),
+                by_month: Vec::new(),
                 weekend_policy: WeekendPolicy::Create,
                 first_date,
                 end: EndSpec::Never,

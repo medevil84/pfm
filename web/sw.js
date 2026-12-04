@@ -4,7 +4,7 @@
 //   - Static assets (CSS, JS, images, fonts): cache-first with versioned keys
 //   - Navigation requests (HTML): network-first, fall back to cached index.html
 
-const CACHE_NAME = 'pfm-static-v9';
+const CACHE_NAME = 'pfm-static-v10';
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
