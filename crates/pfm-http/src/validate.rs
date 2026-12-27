@@ -7,6 +7,8 @@
 //! - IBAN format (country prefix + 2 check digits + alphanumeric body)
 //! - Email format (basic RFC 5322: `local@domain`)
 //! - Amount bounds (absolute ceiling on cent values)
+//!
+//! Creation and update of the same resource go through the same checks.
 
 use axum::http::StatusCode;
 
@@ -18,8 +20,11 @@ use crate::error::ApiError;
 pub const MAX_NAME_LEN: usize = 128;
 /// Maximum length for a free-text note or memo.
 pub const MAX_NOTE_LEN: usize = 1024;
-/// Maximum length for a transaction description.
-pub const MAX_DESCRIPTION_LEN: usize = 512;
+pub use pfm_domain::input_limits::{MAX_CENTS_ABS, MAX_DESCRIPTION_LEN};
+/// Maximum length for a recurrence pattern (an RRULE string).
+pub const MAX_PATTERN_LEN: usize = 512;
+/// Maximum length for a client-generated idempotency key.
+pub const MAX_CLIENT_ID_LEN: usize = 64;
 /// Maximum length for an IBAN (SEPA max is 34 chars).
 pub const MAX_IBAN_LEN: usize = 34;
 /// Maximum length for an email address.
@@ -30,8 +35,10 @@ pub const MAX_USERNAME_LEN: usize = 64;
 pub const MAX_PASSWORD_LEN: usize = 128;
 /// Minimum password length.
 pub const MIN_PASSWORD_LEN: usize = 8;
-/// Absolute ceiling on a single amount in cents (±100 billion in cents = ±1 billion in major units).
-pub const MAX_CENTS_ABS: i64 = 100_000_000_000;
+/// Most past occurrences an averaged recurrence may look back at.
+pub const MAX_AVG_N: i64 = 1_000;
+/// Most occurrences a recurrence may be limited to.
+pub const MAX_END_COUNT: i64 = 1_000_000;
 
 // ─── Validators ──────────────────────────────────────────────────────────────
 
@@ -64,6 +71,15 @@ pub fn require_json_content_type(headers: &axum::http::HeaderMap) -> Result<(), 
     }
 }
 
+/// Parse a `YYYY-MM-DD` date sent by a client, refusing years outside the
+/// supported range (see [`pfm_domain::date_limits`]).
+pub fn parse_date(s: &str) -> Result<chrono::NaiveDate, ApiError> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .filter(|d| pfm_domain::is_supported_date(*d))
+        .ok_or_else(|| ApiError::bad_request("errors.invalid_date"))
+}
+
 /// Validate that a non-empty string does not exceed `max_len` characters.
 pub fn check_len(s: &str, max_len: usize, field: &str) -> Result<(), ApiError> {
     if s.is_empty() {
@@ -73,14 +89,12 @@ pub fn check_len(s: &str, max_len: usize, field: &str) -> Result<(), ApiError> {
             format!("{field} must not be empty"),
         ));
     }
-    if s.len() > max_len {
+    let len = s.chars().count();
+    if len > max_len {
         return Err(ApiError::with_args(
             StatusCode::BAD_REQUEST,
             "errors.validation",
-            format!(
-                "{field} must be at most {max_len} characters (got {})",
-                s.len()
-            ),
+            format!("{field} must be at most {max_len} characters (got {len})"),
         ));
     }
     Ok(())
@@ -142,14 +156,12 @@ pub fn check_len_opt(
                 format!("{field} must not be empty"),
             ));
         }
-        if val.len() > max_len {
+        let len = val.chars().count();
+        if len > max_len {
             return Err(ApiError::with_args(
                 StatusCode::BAD_REQUEST,
                 "errors.validation",
-                format!(
-                    "{field} must be at most {max_len} characters (got {})",
-                    val.len()
-                ),
+                format!("{field} must be at most {max_len} characters (got {len})"),
             ));
         }
     }
@@ -198,12 +210,42 @@ pub fn check_iban(iban: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate an optional IBAN: if `Some`, must pass `check_iban`.
-pub fn check_iban_opt(iban: &Option<String>) -> Result<(), ApiError> {
-    if let Some(ref v) = iban {
-        check_iban(v)?;
+/// Normalise and validate an optional IBAN: spaces (IBANs are printed in groups
+/// of four) are dropped and letters upper-cased. An empty one is kept as is,
+/// meaning "no IBAN".
+pub fn normalize_iban_opt(iban: &Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = iban else {
+        return Ok(None);
+    };
+    let iban: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if !iban.is_empty() {
+        check_iban(&iban)?;
     }
-    Ok(())
+    Ok(Some(iban))
+}
+
+/// Validate a number against an inclusive range.
+pub fn check_range(
+    value: i64,
+    range: std::ops::RangeInclusive<i64>,
+    field: &str,
+) -> Result<(), ApiError> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    Err(ApiError::with_args(
+        StatusCode::BAD_REQUEST,
+        "errors.validation",
+        format!(
+            "{field} must be between {} and {} (got {value})",
+            range.start(),
+            range.end()
+        ),
+    ))
 }
 
 /// Validate a basic email format: `local@domain` where domain has at least
@@ -270,7 +312,7 @@ pub fn check_password(pw: &str) -> Result<(), ApiError> {
 
 /// Validate that a cent value is within the absolute bounds.
 pub fn check_cents(cents: i64) -> Result<(), ApiError> {
-    if cents.abs() > MAX_CENTS_ABS {
+    if !pfm_domain::is_supported_amount(cents) {
         return Err(ApiError::with_args(
             StatusCode::BAD_REQUEST,
             "errors.validation",
@@ -293,26 +335,15 @@ pub fn check_cents_opt(cents: &Option<i64>) -> Result<(), ApiError> {
 
 // ─── Convenience: validate a full set of fields ─────────────────────────────
 
-/// Validate common account fields (name, note, iban).
-pub fn validate_account_fields(
-    name: &str,
-    note: &Option<String>,
-    iban: &Option<String>,
-) -> Result<(), ApiError> {
-    check_len(name, MAX_NAME_LEN, "name")?;
-    check_len_opt(note, MAX_NOTE_LEN, "note", true)?;
-    check_iban_opt(iban)?;
-    Ok(())
-}
-
-/// Validate common transaction fields (description, note, cents).
+/// Validate common transaction fields (description, note, cents). An update
+/// passes `None` for whatever it leaves unchanged.
 pub fn validate_tx_fields(
     description: &Option<String>,
     note: &Option<String>,
-    cents: i64,
+    cents: Option<i64>,
 ) -> Result<(), ApiError> {
     check_len_opt(description, MAX_DESCRIPTION_LEN, "description", true)?;
     check_len_opt(note, MAX_NOTE_LEN, "note", true)?;
-    check_cents(cents)?;
+    check_cents_opt(&cents)?;
     Ok(())
 }

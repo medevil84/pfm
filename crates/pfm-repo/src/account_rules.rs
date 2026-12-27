@@ -79,7 +79,7 @@ impl AccountRulesRepo for SqlxAccountRulesRepo {
               (id, account_id, name, category_id, calc_type, value, is_annual, \
                annual_cap_cents, cadence, charge_day, charge_month, cond_base, cond_op, \
                cond_threshold, active, created_at, updated_at, prorata_days) \
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&rule.account_id)
@@ -111,7 +111,7 @@ impl AccountRulesRepo for SqlxAccountRulesRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<AccountRule>, sqlx::Error> {
-        let sql = format!("SELECT {RULE_COLUMNS} FROM account_rules WHERE id = $1");
+        let sql = format!("SELECT {RULE_COLUMNS} FROM account_rules WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -121,7 +121,7 @@ impl AccountRulesRepo for SqlxAccountRulesRepo {
 
     async fn list_for_account(&self, account_id: &str) -> Result<Vec<AccountRule>, sqlx::Error> {
         let sql =
-            format!("SELECT {RULE_COLUMNS} FROM account_rules WHERE account_id = $1 ORDER BY name");
+            format!("SELECT {RULE_COLUMNS} FROM account_rules WHERE account_id = ? ORDER BY name");
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(account_id)
             .fetch_all(&self.pool)
@@ -133,12 +133,11 @@ impl AccountRulesRepo for SqlxAccountRulesRepo {
         let updated_at = now_rfc3339();
         sqlx::query(
             "UPDATE account_rules SET \
-              account_id = $2, name = $3, category_id = $4, calc_type = $5, value = $6, \
-              is_annual = $7, annual_cap_cents = $8, cadence = $9, charge_day = $10, \
-              charge_month = $11, cond_base = $12, cond_op = $13, cond_threshold = $14, \
-              active = $15, updated_at = $16, prorata_days = $17 WHERE id = $1",
+              account_id = ?, name = ?, category_id = ?, calc_type = ?, value = ?, \
+              is_annual = ?, annual_cap_cents = ?, cadence = ?, charge_day = ?, \
+              charge_month = ?, cond_base = ?, cond_op = ?, cond_threshold = ?, \
+              active = ?, updated_at = ?, prorata_days = ? WHERE id = ?",
         )
-        .bind(&rule.id)
         .bind(&rule.account_id)
         .bind(&rule.name)
         .bind(&rule.category_id)
@@ -155,13 +154,14 @@ impl AccountRulesRepo for SqlxAccountRulesRepo {
         .bind(int_bool(rule.active))
         .bind(&updated_at)
         .bind(int_bool(rule.prorata_days))
+        .bind(&rule.id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM account_rules WHERE id = $1")
+        let result = sqlx::query("DELETE FROM account_rules WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;

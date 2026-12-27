@@ -99,7 +99,7 @@ impl OverridesRepo for SqlxOverridesRepo {
         rec_id: &str,
     ) -> Result<Vec<RecurrenceOverride>, sqlx::Error> {
         let sql = format!(
-            "SELECT {OVERRIDE_COLUMNS} FROM recurrence_overrides WHERE rec_id = $1 ORDER BY date"
+            "SELECT {OVERRIDE_COLUMNS} FROM recurrence_overrides WHERE rec_id = ? ORDER BY date"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(rec_id)
@@ -114,7 +114,7 @@ impl OverridesRepo for SqlxOverridesRepo {
         date: NaiveDate,
     ) -> Result<Option<RecurrenceOverride>, sqlx::Error> {
         let sql = format!(
-            "SELECT {OVERRIDE_COLUMNS} FROM recurrence_overrides WHERE rec_id = $1 AND date = $2"
+            "SELECT {OVERRIDE_COLUMNS} FROM recurrence_overrides WHERE rec_id = ? AND date = ?"
         );
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(rec_id)
@@ -136,7 +136,7 @@ impl OverridesRepo for SqlxOverridesRepo {
 
         let base = "INSERT INTO recurrence_overrides \
               (id, rec_id, date, amount_cents, description, created_at) \
-              VALUES ($1, $2, $3, $4, $5, $6)";
+              VALUES (?, ?, ?, ?, ?, ?)";
         let sql = format!(
             "{base} {}",
             self.dialect
@@ -160,12 +160,11 @@ impl OverridesRepo for SqlxOverridesRepo {
     }
 
     async fn delete(&self, rec_id: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
-        let result =
-            sqlx::query("DELETE FROM recurrence_overrides WHERE rec_id = $1 AND date = $2")
-                .bind(rec_id)
-                .bind(date_iso(date))
-                .execute(&self.pool)
-                .await?;
+        let result = sqlx::query("DELETE FROM recurrence_overrides WHERE rec_id = ? AND date = ?")
+            .bind(rec_id)
+            .bind(date_iso(date))
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -178,19 +177,19 @@ impl OverridesRepo for SqlxOverridesRepo {
         let result = match from {
             Some(from) => {
                 sqlx::query(
-                    "UPDATE recurrence_overrides SET amount_cents = $3 \
-                     WHERE rec_id = $1 AND date >= $2",
+                    "UPDATE recurrence_overrides SET amount_cents = ? \
+                     WHERE rec_id = ? AND date >= ?",
                 )
+                .bind(amount_cents)
                 .bind(rec_id)
                 .bind(date_iso(from))
-                .bind(amount_cents)
                 .execute(&self.pool)
                 .await?
             }
             None => {
-                sqlx::query("UPDATE recurrence_overrides SET amount_cents = $2 WHERE rec_id = $1")
-                    .bind(rec_id)
+                sqlx::query("UPDATE recurrence_overrides SET amount_cents = ? WHERE rec_id = ?")
                     .bind(amount_cents)
+                    .bind(rec_id)
                     .execute(&self.pool)
                     .await?
             }

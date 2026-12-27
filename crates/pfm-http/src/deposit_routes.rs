@@ -1,12 +1,11 @@
-﻿//! Deposit-interest route handlers: preview the interest accrued over a period
-//! and consolidate (credit) it onto the linked current account.
+﻿//! Interest route handlers for deposits and interest-bearing current accounts:
+//! preview the interest accrued over a period and consolidate (credit) it.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::NaiveDate;
 
 use pfm_service::DepositError;
 
@@ -14,6 +13,7 @@ use crate::dto::{ConsolidateRequest, ConsolidateResponse, InterestDto, InterestQ
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::parse_date;
 
 /// Build the deposit-interest routes router.
 pub fn deposit_routes() -> Router<Arc<AppState>> {
@@ -41,11 +41,6 @@ impl From<DepositError> for ApiError {
             Internal(msg) => Self::internal(Some(msg)),
         }
     }
-}
-
-fn parse_date(s: &str) -> Result<NaiveDate, ApiError> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))
 }
 
 /// `GET /accounts/{id}/deposit/interest?from=...&to=...`

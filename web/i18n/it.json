@@ -144,7 +144,7 @@
   "modal.acct.delete": "Elimina conto",
   "modal.acct.edit": "Modifica conto",
   "modal.acct.hint_card": "I movimenti si accumulano e vengono addebitati sul conto di appoggio nel giorno indicato.",
-  "modal.acct.hint_current": "Conto di pagamento: entra nella liquidità e nel patrimonio.",
+  "modal.acct.hint_current": "Conto di pagamento: entra nella liquidità e nel patrimonio. Se è remunerato indica il tasso lordo, altrimenti lascialo vuoto.",
   "modal.acct.hint_deposit": "Conto di risparmio: entra nel patrimonio, non nella spesa quotidiana.",
   "modal.acct.hint_virtual": "Salvadanaio: accantona una parte di un conto reale e può essere escluso dal registro.",
   "modal.acct.initial_balance": "Saldo iniziale",

@@ -105,7 +105,7 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
               (id, owner_id, description, category_id, kind, amount_cents, account_id, \
                pattern, weekend, first_date, end_type, end_date, end_count, mode, avg_n, \
                active, note, linked_account_id, linked_category_id, created_at, updated_at) \
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&rec.owner_id)
@@ -140,7 +140,7 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<Recurrence>, sqlx::Error> {
-        let sql = format!("SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE id = $1");
+        let sql = format!("SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -150,7 +150,7 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
 
     async fn list_for_owner(&self, owner_id: &str) -> Result<Vec<Recurrence>, sqlx::Error> {
         let sql = format!(
-            "SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE owner_id = $1 ORDER BY description"
+            "SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE owner_id = ? ORDER BY description"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(owner_id)
@@ -161,7 +161,7 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
 
     async fn list_for_account(&self, account_id: &str) -> Result<Vec<Recurrence>, sqlx::Error> {
         let sql = format!(
-            "SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE account_id = $1 ORDER BY description"
+            "SELECT {RECURRENCE_COLUMNS} FROM recurrences WHERE account_id = ? ORDER BY description"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(account_id)
@@ -174,12 +174,11 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
         let updated_at = now_rfc3339();
         sqlx::query(
             "UPDATE recurrences SET \
-              description = $2, category_id = $3, amount_cents = $4, account_id = $5, \
-              pattern = $6, weekend = $7, first_date = $8, end_type = $9, end_date = $10, \
-              end_count = $11, mode = $12, avg_n = $13, active = $14, note = $15, \
-              linked_account_id = $16, linked_category_id = $17, updated_at = $18 WHERE id = $1",
+              description = ?, category_id = ?, amount_cents = ?, account_id = ?, \
+              pattern = ?, weekend = ?, first_date = ?, end_type = ?, end_date = ?, \
+              end_count = ?, mode = ?, avg_n = ?, active = ?, note = ?, \
+              linked_account_id = ?, linked_category_id = ?, updated_at = ? WHERE id = ?",
         )
-        .bind(&rec.id)
         .bind(&rec.description)
         .bind(&rec.category_id)
         .bind(rec.amount_cents)
@@ -197,13 +196,14 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
         .bind(&rec.linked_account_id)
         .bind(&rec.linked_category_id)
         .bind(&updated_at)
+        .bind(&rec.id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM recurrences WHERE id = $1")
+        let result = sqlx::query("DELETE FROM recurrences WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -229,9 +229,9 @@ impl RecurrencesRepo for SqlxRecurrencesRepo {
     }
 
     async fn set_materialized_through(&self, id: &str, date: NaiveDate) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE recurrences SET materialized_through = $2 WHERE id = $1")
-            .bind(id)
+        sqlx::query("UPDATE recurrences SET materialized_through = ? WHERE id = ?")
             .bind(date_iso(date))
+            .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(())

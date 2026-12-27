@@ -94,7 +94,7 @@ impl TagsRepo for SqlxTagsRepo {
         };
         sqlx::query(
             "INSERT INTO tags (id, label, description, color, created_at, owner_id) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&created.id)
         .bind(&created.label)
@@ -108,7 +108,7 @@ impl TagsRepo for SqlxTagsRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<Tag>, sqlx::Error> {
-        let sql = format!("SELECT {TAG_COLUMNS} FROM tags WHERE id = $1");
+        let sql = format!("SELECT {TAG_COLUMNS} FROM tags WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -123,10 +123,10 @@ impl TagsRepo for SqlxTagsRepo {
     ) -> Result<Option<Tag>, sqlx::Error> {
         let sql = match owner_id {
             Some(_) => format!(
-                "SELECT {TAG_COLUMNS} FROM tags WHERE LOWER(label) = LOWER($1) AND owner_id = $2"
+                "SELECT {TAG_COLUMNS} FROM tags WHERE LOWER(label) = LOWER(?) AND owner_id = ?"
             ),
             None => format!(
-                "SELECT {TAG_COLUMNS} FROM tags WHERE LOWER(label) = LOWER($1) AND owner_id IS NULL"
+                "SELECT {TAG_COLUMNS} FROM tags WHERE LOWER(label) = LOWER(?) AND owner_id IS NULL"
             ),
         };
         let mut q = sqlx::query(AssertSqlSafe(sql)).bind(label);
@@ -157,7 +157,7 @@ impl TagsRepo for SqlxTagsRepo {
     }
 
     async fn disown(&self, owner_id: &str) -> Result<u64, sqlx::Error> {
-        let res = sqlx::query("UPDATE tags SET owner_id = NULL WHERE owner_id = $1")
+        let res = sqlx::query("UPDATE tags SET owner_id = NULL WHERE owner_id = ?")
             .bind(owner_id)
             .execute(&self.pool)
             .await?;
@@ -165,11 +165,11 @@ impl TagsRepo for SqlxTagsRepo {
     }
 
     async fn update(&self, tag: &Tag) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE tags SET label = $2, description = $3, color = $4 WHERE id = $1")
-            .bind(&tag.id)
+        sqlx::query("UPDATE tags SET label = ?, description = ?, color = ? WHERE id = ?")
             .bind(&tag.label)
             .bind(&tag.description)
             .bind(&tag.color)
+            .bind(&tag.id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -178,11 +178,11 @@ impl TagsRepo for SqlxTagsRepo {
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
         // Explicit cleanup: do not rely on the driver enforcing the cascade.
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM transaction_tags WHERE tag_id = $1")
+        sqlx::query("DELETE FROM transaction_tags WHERE tag_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let res = sqlx::query("DELETE FROM tags WHERE id = $1")
+        let res = sqlx::query("DELETE FROM tags WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -218,12 +218,12 @@ impl TagsRepo for SqlxTagsRepo {
         tag_ids: &[String],
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM transaction_tags WHERE transaction_id = $1")
+        sqlx::query("DELETE FROM transaction_tags WHERE transaction_id = ?")
             .bind(transaction_id)
             .execute(&mut *tx)
             .await?;
         for tag_id in tag_ids {
-            sqlx::query("INSERT INTO transaction_tags (transaction_id, tag_id) VALUES ($1, $2)")
+            sqlx::query("INSERT INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)")
                 .bind(transaction_id)
                 .bind(tag_id)
                 .execute(&mut *tx)
@@ -241,21 +241,21 @@ impl TagsRepo for SqlxTagsRepo {
         let mut tx = self.pool.begin().await?;
         for tid in transaction_ids {
             for tag_id in remove {
-                sqlx::query(
-                    "DELETE FROM transaction_tags WHERE transaction_id = $1 AND tag_id = $2",
-                )
-                .bind(tid)
-                .bind(tag_id)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("DELETE FROM transaction_tags WHERE transaction_id = ? AND tag_id = ?")
+                    .bind(tid)
+                    .bind(tag_id)
+                    .execute(&mut *tx)
+                    .await?;
             }
             for tag_id in add {
                 // Insert-if-absent, portable across SQLite and MariaDB.
                 sqlx::query(
                     "INSERT INTO transaction_tags (transaction_id, tag_id) \
-                     SELECT $1, $2 WHERE NOT EXISTS \
-                       (SELECT 1 FROM transaction_tags WHERE transaction_id = $1 AND tag_id = $2)",
+                     SELECT ?, ? WHERE NOT EXISTS \
+                       (SELECT 1 FROM transaction_tags WHERE transaction_id = ? AND tag_id = ?)",
                 )
+                .bind(tid)
+                .bind(tag_id)
                 .bind(tid)
                 .bind(tag_id)
                 .execute(&mut *tx)

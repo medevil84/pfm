@@ -1,23 +1,12 @@
 //! Repository-level CRUD tests for categories on SQLite in-memory.
 
 use pfm_domain::{Category, CategoryKind};
-use pfm_repo::{slugify, CategoriesRepo, DbSettings, Engine, SqlxCategoriesRepo, Storage};
+use pfm_repo::{slugify, CategoriesRepo, SqlxCategoriesRepo, Storage};
 
 async fn setup() -> (Storage, SqlxCategoriesRepo) {
     sqlx::any::install_default_drivers();
 
-    let settings = DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".to_string()),
-        sqlite_apply_pragmas: true,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    };
-    let storage = Storage::connect(&settings).await.expect("connect");
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrate");
+    let storage = pfm_repo::testing::storage().await;
 
     let repo = SqlxCategoriesRepo::new(&storage);
     (storage, repo)

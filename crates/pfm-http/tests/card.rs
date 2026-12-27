@@ -19,7 +19,6 @@ use axum::Router;
 use chrono::NaiveDate;
 use pfm_config::{Config, DatabaseConfig, Engine, SecurityConfig};
 use pfm_domain::cycle_bounds;
-use pfm_repo::{DbSettings, Storage};
 use pfm_service::VirtualAccountService;
 use pfm_service::{
     AccountService, AuthService, BulkService, CardService, CategoryService, DepositService,
@@ -65,20 +64,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     };
     let config = Arc::new(config);
 
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
     let pool_owned = pool.clone();
@@ -92,7 +78,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u1', $1, 'test@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u1', ?, 'test@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(TEST_USER)
     .bind(&hash)
@@ -306,7 +292,7 @@ async fn seed_raw(pool: &sqlx::AnyPool, account_id: &str, date: NaiveDate, cents
     sqlx::query(
         "INSERT INTO transactions \
          (id, client_id, account_id, date, cents, description, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(format!("raw-{}", rand::random::<u64>()))
     .bind("u1")
@@ -315,6 +301,7 @@ async fn seed_raw(pool: &sqlx::AnyPool, account_id: &str, date: NaiveDate, cents
     .bind(cents)
     .bind("raw spend")
     .bind("u1")
+    .bind("2024-01-01T00:00:00Z")
     .bind("2024-01-01T00:00:00Z")
     .execute(pool)
     .await

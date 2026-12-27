@@ -1,8 +1,10 @@
 # PFM — Personal Finance Manager
 
+**Italiano** · [English](README.en.md)
+
 Registro finanziario personale, self-hosted, scritto in Rust. Un singolo
 binario serve sia le API sia il frontend (SPA/PWA), con database SQLite o
-MariaDB/MySQL.
+MariaDB.
 
 L'interfaccia è disponibile in **italiano** e **inglese**.
 
@@ -13,7 +15,7 @@ L'interfaccia è disponibile in **italiano** e **inglese**.
 - **Ricorrenze** (regole RRULE) con gestione del fine settimana e dei giorni festivi
   tramite calendari delle festività configurabili.
 - **Carte di credito**: chiusura contabile e addebito automatico del ciclo sul conto di appoggio.
-- **Conti deposito**: interessi giornalieri con ritenuta del 26 %.
+- **Interessi** su conti deposito e, impostando un tasso, sui conti correnti: calcolo giornaliero con ritenuta del 26 %. Il netto dei depositi va sul conto di appoggio.
 - **Regole di spesa sui conti**: canoni, imposta di bollo e commissioni, con condizioni e tetti annui.
 - **Budget** con avanzamento per periodo.
 - **Import CSV** con profili salvabili e deduplicazione; **export CSV**.
@@ -25,7 +27,7 @@ L'interfaccia è disponibile in **italiano** e **inglese**.
 ## Sicurezza
 
 Hashing delle password con Argon2id, sessioni firmate, protezione CSRF
-(double-submit), rate limiting sul login, header di sicurezza e CSP restrittiva,
+(double-submit), rate limiting su login e cambio password, header di sicurezza e CSP restrittiva,
 gestione dei reverse proxy fidati. Il dettaglio è in
 [docs/security-checklist.md](docs/security-checklist.md).
 
@@ -49,7 +51,7 @@ e vengono eseguite all'avvio.
 
 ## Requisiti
 
-- Toolchain Rust stabile (definita in `rust-toolchain.toml`, MSRV 1.75)
+- Toolchain Rust stabile (definita in `rust-toolchain.toml`, MSRV 1.94)
 - Opzionali per `build.sh`: `node` (controlli e test del frontend) e `python`
   (controlli su id del DOM e parità dei cataloghi i18n)
 
@@ -121,7 +123,7 @@ Le variabili d'ambiente usano il prefisso `PFM_` e `__` come separatore:
 ```bash
 PFM_SERVER__PORT=9000
 PFM_DATABASE__ENGINE=mariadb
-PFM_DATABASE__MARIADB__URL="mysql://user:pass@localhost:3306/pfm"
+PFM_DATABASE__MARIADB_URL="mysql://user:pass@localhost:3306/pfm"
 ```
 
 Sezioni principali: `[server]`, `[database]` (SQLite o MariaDB), `[i18n]`,
@@ -132,6 +134,26 @@ Sezioni principali: `[server]`, `[database]` (SQLite o MariaDB), `[i18n]`,
 > Puoi generarlo con `openssl rand -hex 32` e inserirlo in `config.toml` oppure
 > passarlo come `PFM_SECURITY__SESSION_SECRET`. Se lo lasci vuoto viene generata
 > una chiave effimera e le sessioni non sopravvivono al riavvio.
+
+### MariaDB
+
+Serve MariaDB (provato con la 11.4; MySQL non è supportato) e un database vuoto:
+
+```sql
+CREATE DATABASE pfm;
+```
+
+Le tabelle vengono create al primo avvio. Non c'è un passaggio automatico dei
+dati da SQLite a MariaDB.
+
+I due motori hanno migrazioni separate: `migrations/` (SQLite) e
+`migrations/mariadb/`. Ogni nuova migrazione va aggiunta in entrambe con lo
+stesso numero. Per eseguire gli stessi test su un server MariaDB **usa e getta**
+(ogni test crea un database `pfm_test_…` e lo lascia lì):
+
+```bash
+PFM_TEST_MARIADB_URL="mysql://root@127.0.0.1:3307" cargo test --workspace
+```
 
 ## Dietro un reverse proxy
 

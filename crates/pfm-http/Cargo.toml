@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-tower-http = { workspace = true }
 tower = { workspace = true }
 tower-sessions = { workspace = true }
 pfm-service = { workspace = true }
@@ -30,6 +29,7 @@ chrono = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+pfm-repo = { workspace = true, features = ["testing"] }
 tower = { workspace = true, features = ["util"] }
 http-body-util = { workspace = true }
 sqlx = { workspace = true }

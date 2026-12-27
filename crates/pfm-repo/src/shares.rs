@@ -63,11 +63,12 @@ impl SqlxSharesRepo {
     pub async fn related_user_ids(&self, user_id: &str) -> Result<Vec<String>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT a.owner_id AS uid FROM account_shares s \
-               JOIN accounts a ON a.id = s.account_id WHERE s.user_id = $1 \
+               JOIN accounts a ON a.id = s.account_id WHERE s.user_id = ? \
              UNION \
              SELECT s.user_id AS uid FROM account_shares s \
-               JOIN accounts a ON a.id = s.account_id WHERE a.owner_id = $1",
+               JOIN accounts a ON a.id = s.account_id WHERE a.owner_id = ?",
         )
+        .bind(user_id)
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
@@ -95,14 +96,12 @@ impl SharesRepo for SqlxSharesRepo {
 
         if let Some(entry) = &existing {
             // Update the level in place.
-            sqlx::query(
-                "UPDATE account_shares SET level = $1 WHERE account_id = $2 AND user_id = $3",
-            )
-            .bind(level.as_str())
-            .bind(account_id)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
+            sqlx::query("UPDATE account_shares SET level = ? WHERE account_id = ? AND user_id = ?")
+                .bind(level.as_str())
+                .bind(account_id)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
             return Ok(ShareEntry {
                 level,
                 ..entry.clone()
@@ -114,7 +113,7 @@ impl SharesRepo for SqlxSharesRepo {
 
         sqlx::query(
             "INSERT INTO account_shares (id, account_id, user_id, level, created_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(account_id)
@@ -134,12 +133,11 @@ impl SharesRepo for SqlxSharesRepo {
     }
 
     async fn remove(&self, account_id: &str, user_id: &str) -> Result<bool, sqlx::Error> {
-        let result =
-            sqlx::query("DELETE FROM account_shares WHERE account_id = $1 AND user_id = $2")
-                .bind(account_id)
-                .bind(user_id)
-                .execute(&self.pool)
-                .await?;
+        let result = sqlx::query("DELETE FROM account_shares WHERE account_id = ? AND user_id = ?")
+            .bind(account_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -149,7 +147,7 @@ impl SharesRepo for SqlxSharesRepo {
         user_id: &str,
     ) -> Result<Option<ShareEntry>, sqlx::Error> {
         let sql = format!(
-            "SELECT {SHARE_COLUMNS} FROM account_shares WHERE account_id = $1 AND user_id = $2"
+            "SELECT {SHARE_COLUMNS} FROM account_shares WHERE account_id = ? AND user_id = ?"
         );
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(account_id)
@@ -160,7 +158,7 @@ impl SharesRepo for SqlxSharesRepo {
     }
 
     async fn list_for_account(&self, account_id: &str) -> Result<Vec<ShareEntry>, sqlx::Error> {
-        let sql = format!("SELECT {SHARE_COLUMNS} FROM account_shares WHERE account_id = $1");
+        let sql = format!("SELECT {SHARE_COLUMNS} FROM account_shares WHERE account_id = ?");
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(account_id)
             .fetch_all(&self.pool)
@@ -169,7 +167,7 @@ impl SharesRepo for SqlxSharesRepo {
     }
 
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<ShareEntry>, sqlx::Error> {
-        let sql = format!("SELECT {SHARE_COLUMNS} FROM account_shares WHERE user_id = $1");
+        let sql = format!("SELECT {SHARE_COLUMNS} FROM account_shares WHERE user_id = ?");
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(user_id)
             .fetch_all(&self.pool)
@@ -181,7 +179,7 @@ impl SharesRepo for SqlxSharesRepo {
         let row = sqlx::query(
             "SELECT 1 FROM account_shares s \
              INNER JOIN users u ON u.id = s.user_id \
-             WHERE s.account_id = $1 AND u.email = $2 LIMIT 1",
+             WHERE s.account_id = ? AND u.email = ? LIMIT 1",
         )
         .bind(account_id)
         .bind(email)

@@ -8,7 +8,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::delete;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::NaiveDate;
 
 use pfm_domain::{AccountKind, ShareLevel};
 use pfm_service::accounts::{AccountCreateCmd, AccountUpdateCmd};
@@ -23,7 +22,8 @@ use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
 use crate::validate::{
-    check_cents, check_cents_opt, check_email, check_icon, validate_account_fields,
+    check_cents, check_cents_opt, check_email, check_icon, check_len, check_len_opt,
+    normalize_iban_opt, parse_date, MAX_NAME_LEN, MAX_NOTE_LEN,
 };
 
 /// Build the account routes router.
@@ -44,9 +44,11 @@ pub fn account_routes() -> Router<Arc<AppState>> {
 }
 
 fn to_create_cmd(req: &AccountCreateRequest) -> Result<AccountCreateCmd, ApiError> {
-    validate_account_fields(&req.name, &req.note, &req.iban)?;
+    check_len(&req.name, MAX_NAME_LEN, "name")?;
+    check_len_opt(&req.note, MAX_NOTE_LEN, "note", true)?;
+    let iban = normalize_iban_opt(&req.iban)?.filter(|i| !i.is_empty());
     if let Some(ref c) = req.currency {
-        if c.len() > 3 || !c.chars().all(|ch| ch.is_ascii_uppercase()) {
+        if c.len() != 3 || !c.chars().all(|ch| ch.is_ascii_uppercase()) {
             return Err(ApiError::with_args(
                 StatusCode::BAD_REQUEST,
                 "errors.validation",
@@ -68,15 +70,14 @@ fn to_create_cmd(req: &AccountCreateRequest) -> Result<AccountCreateCmd, ApiErro
         )
     })?;
 
-    let start_date = NaiveDate::parse_from_str(&req.start_date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
+    let start_date = parse_date(&req.start_date)?;
 
     Ok(AccountCreateCmd {
         name: req.name.clone(),
         kind,
         icon: req.icon.clone(),
         note: req.note.clone(),
-        iban: req.iban.clone(),
+        iban,
         currency: req.currency.clone(),
         start_date,
         start_balance_cents: req.start_balance_cents,
@@ -91,6 +92,12 @@ fn to_create_cmd(req: &AccountCreateRequest) -> Result<AccountCreateCmd, ApiErro
 }
 
 fn to_update_cmd(req: &AccountUpdateRequest) -> Result<AccountUpdateCmd, ApiError> {
+    check_len_opt(&req.name, MAX_NAME_LEN, "name", false)?;
+    check_len_opt(&req.note, MAX_NOTE_LEN, "note", true)?;
+    let iban = normalize_iban_opt(&req.iban)?;
+    check_cents_opt(&req.limit_cents)?;
+    check_cents_opt(&req.goal_cents)?;
+    check_cents_opt(&req.min_balance_cents)?;
     if let Some(icon) = req.icon.as_deref() {
         check_icon(icon)?;
     }
@@ -98,7 +105,7 @@ fn to_update_cmd(req: &AccountUpdateRequest) -> Result<AccountUpdateCmd, ApiErro
         name: req.name.clone(),
         icon: req.icon.clone(),
         note: req.note.clone(),
-        iban: req.iban.clone(),
+        iban,
         limit_cents: req.limit_cents,
         charge_day: req.charge_day,
         closing_day: req.closing_day,
@@ -153,7 +160,7 @@ async fn list_accounts(
 
     let dtos = accounts
         .iter()
-        .filter(|a| kind.map_or(true, |k| a.kind == k))
+        .filter(|a| kind.is_none_or(|k| a.kind == k))
         .map(AccountDto::from)
         .collect();
     Ok(Json(dtos))

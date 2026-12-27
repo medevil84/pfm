@@ -88,7 +88,8 @@ pub struct Account {
     pub closing_day: Option<i32>,
     /// (deposit / virtual) the backing current account.
     pub primary_account_id: Option<String>,
-    /// (deposit) gross annual rate in basis points (e.g. 300 = 3.00%).
+    /// (deposit / current) gross annual rate in basis points (e.g. 300 = 3.00%).
+    /// Optional on a current account, where `None` or 0 means no interest.
     pub rate_pct_bps: Option<i64>,
     /// (virtual) the savings goal in cents.
     pub goal_cents: Option<i64>,

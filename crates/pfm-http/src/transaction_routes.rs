@@ -7,7 +7,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use pfm_domain::RegisterResult;
@@ -22,7 +21,7 @@ use crate::dto::{
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
-use crate::validate::{check_cents, validate_tx_fields};
+use crate::validate::{check_len_opt, parse_date, validate_tx_fields, MAX_CLIENT_ID_LEN};
 
 /// Build the transaction routes router.
 pub fn transaction_routes() -> Router<Arc<AppState>> {
@@ -92,9 +91,9 @@ async fn suggest_descriptions(
 }
 
 fn to_create_cmd(req: &TransactionCreateRequest) -> Result<TransactionCreateCmd, ApiError> {
-    let date = NaiveDate::parse_from_str(&req.date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
-    validate_tx_fields(&req.description, &req.note, req.cents)?;
+    let date = parse_date(&req.date)?;
+    validate_tx_fields(&req.description, &req.note, Some(req.cents))?;
+    check_len_opt(&req.client_id, MAX_CLIENT_ID_LEN, "client_id", true)?;
 
     Ok(TransactionCreateCmd {
         account_id: req.account_id.clone(),
@@ -109,15 +108,10 @@ fn to_create_cmd(req: &TransactionCreateRequest) -> Result<TransactionCreateCmd,
 
 fn to_update_cmd(req: &TransactionUpdateRequest) -> Result<TransactionUpdateCmd, ApiError> {
     let date = match &req.date {
-        Some(d) => Some(
-            NaiveDate::parse_from_str(d, "%Y-%m-%d")
-                .map_err(|_| ApiError::bad_request("errors.invalid_date"))?,
-        ),
+        Some(d) => Some(parse_date(d)?),
         None => None,
     };
-    if let Some(c) = req.cents {
-        check_cents(c)?;
-    }
+    validate_tx_fields(&req.description, &req.note, req.cents)?;
 
     Ok(TransactionUpdateCmd {
         date,
@@ -160,10 +154,8 @@ async fn list_transactions(
     AuthUserId(user_id): AuthUserId,
     Query(params): Query<RegisterQueryParams>,
 ) -> Result<Json<RegisterResponse>, ApiError> {
-    let from = NaiveDate::parse_from_str(&params.from, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
-    let to = NaiveDate::parse_from_str(&params.to, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
+    let from = parse_date(&params.from)?;
+    let to = parse_date(&params.to)?;
 
     if from > to {
         return Err(ApiError::bad_request("errors.date_range_order"));

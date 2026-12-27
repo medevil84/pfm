@@ -1,6 +1,6 @@
 # Step 18 — Security Review Checklist
 
-Date: 2026-09-07 (revised 2026-10-08 after the security audit — see section 11)
+Date: 2026-09-07 (revised 2026-10-08 after the security audit — see section 11; last updated 2026-12-28)
 Status: ✅ Complete
 
 ---
@@ -71,8 +71,10 @@ Status: ✅ Complete
 | Unshared user cannot write others' data | ✅ | Tested: `unshared_user_cannot_write_others_account` |
 | Transaction/transfer permission scoped | ✅ | Tested: `unauthorized_user_cannot_read_register`, `unauthorized_user_cannot_create_transaction` |
 | Bulk operations check all IDs | ✅ | Tested: `bulk_delete_mixed_permissions_rejected` |
+| Only the owner (or an admin) can delete an account | ✅ | A write share is not enough. Tested: `write_share_cannot_delete_the_account` |
 | Export respects share permissions | ✅ | Tested: `export_forbidden_for_unshared_user` |
 | Recurrences respect share permissions | ✅ | Tested: `unshared_user_cannot_read_rule`, `unshared_user_cannot_override_rule` |
+| Changing a transfer recurrence needs write access on the linked account too | ✅ | With the main account alone one can only pause, unlink or delete it. Tested: `main_account_share_does_not_reach_the_linked_account` |
 | Rules respect share permissions | ✅ | Tested: `unshared_user_cannot_read_rules`, `unshared_user_cannot_create_rule` |
 | Admin impersonation writes correct actor | ✅ | Tested: `impersonation_writes_audit_with_correct_actor_and_impersonated` |
 | Ids supplied in a request body are authorised too | ✅ | `primary_account_id` (card / deposit), `linked_account_id` and the *current* account of a recurrence, both ends of a transfer being moved — each needs write access (`tests/hardening.rs`) |
@@ -93,6 +95,7 @@ Status: ✅ Complete
 | Login failure | `LoginFailed` | ✅ | `audit_log_written_on_failed_login` |
 | Logout | `Logout` | ✅ | (implicit in logout flow) |
 | Password change | `PasswordChanged` | ✅ | (implicit in change_password flow) |
+| Password change refused (wrong current password) | `PasswordChangeFailed` | ✅ | `password_change_guessing_is_throttled_and_audited` |
 | Account created | `AccountCreated` | ✅ | (service layer) |
 | Account deleted (self) | `AccountSelfDeleted` | ✅ | (service layer, Step 18 addition) |
 | Account shared | `AccountShared` | ✅ | (service layer, Step 18 addition) |
@@ -119,14 +122,21 @@ Status: ✅ Complete
 | `name` (account/category) | Length 1–128 | `validate::check_len` |
 | `note` | Length ≤ 1024 | `validate::check_len_opt` |
 | `description` (transaction) | Length ≤ 512 | `validate::check_len_opt` |
-| `iban` | 15–34 chars, country code valid, alphanumeric | `validate::check_iban` |
+| `iban` | Spaces dropped and upper-cased, then 15–34 chars, country code valid, alphanumeric | `validate::normalize_iban_opt` |
 | `cents` | Absolute value ≤ 100,000,000,000 (±1B EUR) | `validate::check_cents` |
 | `date` | Valid `YYYY-MM-DD` via `NaiveDate::parse` | In each handler |
 | `currency` | 3-char ASCII uppercase | In `to_create_cmd` |
 | `kind` (enum) | Must parse to valid variant | In each handler |
+| `value` (percentage fee rule) | 0–10000 basis points | `FeeRuleService::validate` |
+| `pattern`, `avg_n`, `end_count` (recurrence) | ≤ 512 chars, 0–1000, 1–1000000 | `recurrence_routes::check_fields` |
+| CSV rows | Same amount limit; descriptions shortened to 512 chars | `pfm_domain::import`, `ImportService::commit` |
 | JSON body | Max 1 MiB, must parse | `axum::body::to_bytes` + `serde_json` |
 
-**Implementation**: `crates/pfm-http/src/validate.rs` (helpers), applied in route handlers before service calls.
+Creation and update of the same resource go through the same checks.
+
+**Implementation**: `crates/pfm-http/src/validate.rs` (helpers), applied in route handlers before service calls; limits shared with the import are in `crates/pfm-domain/src/input_limits.rs`.
+
+**Tests**: `tests/hardening.rs` → `*_limits_apply_to_create_and_update`, `csv_import_respects_the_same_limits`
 
 ---
 
@@ -135,24 +145,25 @@ Status: ✅ Complete
 | Aspect | Status | Notes |
 |--------|--------|-------|
 | Login rate limited | ✅ | Sliding window, 5 attempts per 60s per (IP, username) **and** 6× that per IP across all usernames (password spraying) |
+| Password change rate limited | ✅ | Same allowance as login, per signed-in user, counted separately from logins |
 | Key is the resolved client IP (no port) | ✅ | See section 2 |
 | Limiter memory is bounded | ✅ | Pruned past 1024 keys, hard cap of 50,000 keys (fails closed for new keys) |
-| Returns 429 | ✅ | `ApiError::too_many_requests()` |
+| Returns 429 | ✅ | `ApiError::too_many_requests()` (login), `ApiError::rate_limited()` (password change, hashing queue full) |
 | Argon2 runs off the async workers | ✅ | `spawn_blocking`, at most 2 hashes in parallel, then 429 after a 10 s queue timeout — 64 MiB per hash would otherwise let parallel logins exhaust memory |
 | Unknown user costs the same as a wrong password | ✅ | A dummy hash with the configured parameters is verified |
 | "Account disabled" only after the password verified | ✅ | Otherwise it confirmed that the account exists |
 | In-memory (single instance) | ✅ | Adequate for single-process deployment |
 
-**Tests**: `tests/auth.rs` → `login_rate_limited_after_threshold`; `tests/hardening.rs` → `login_throttle_*`, `disabled_account_is_indistinguishable_without_the_password`
+**Tests**: `tests/auth.rs` → `login_rate_limited_after_threshold`; `tests/hardening.rs` → `login_throttle_*`, `disabled_account_is_indistinguishable_without_the_password`, `password_change_*`
 
 ---
 
-## 8. Dependency Audit (cargo audit)
+## 8. Dependency Audit
 
-**Command**: `cargo audit`
-**Date**: 2026-09-07
-**Result**: ✅ **0 vulnerabilities** across 313 crate dependencies
-**Advisory DB**: RustSec (https://github.com/RustSec/advisory-db.git), 1240 advisories loaded
+**Command**: `cargo audit` (or a lookup of `Cargo.lock` on https://osv.dev, used for the run below)
+**Date**: 2026-12-27
+**Result**: ✅ **0 known vulnerabilities** across 321 crate dependencies, after `cargo update`
+**Unmaintained**: `chrono` (RUSTSEC-2026-0543, used throughout) and `chrono-tz` (RUSTSEC-2026-0555, through `rrule`). No vulnerability is reported for either; replacing them is still open
 **Cargo.lock**: Pinned and committed
 
 ---
@@ -223,7 +234,7 @@ Each item below has a regression test in `crates/pfm-http/tests/hardening.rs`
 * Administrators browse the same category / tag lists as everyone (own, shared, collaborators'); they can still open, edit or delete any item by id.
 * Looking up a share target by e-mail (`POST /accounts/{id}/shares`) still tells an account owner whether an address is registered. This is inherent to sharing by e-mail and was left as is.
 * `style-src 'unsafe-inline'` remains in the CSP (the SPA uses inline styles).
-* The MariaDB path of migration `0020` could not be executed here (SQLite only); it uses only `ADD COLUMN`, `CREATE TABLE`, `INSERT … SELECT`, `DROP TABLE` and `RENAME`.
+* MariaDB has its own schema (`migrations/mariadb/`). The whole test suite runs on it with `PFM_TEST_MARIADB_URL`; verified on MariaDB 11.4.
 
 ---
 
@@ -232,9 +243,9 @@ Each item below has a regression test in `crates/pfm-http/tests/hardening.rs`
 | Gate | Result |
 |------|--------|
 | `cargo check` | ✅ |
-| `cargo test --workspace` (510 tests, 24 of them the new regression suite) | ✅ |
+| `cargo test --workspace` (559 tests, on SQLite and on MariaDB 11.4) | ✅ |
 | `cargo clippy --workspace --all-targets -- -D warnings` | ✅ |
 | `cargo fmt --check` | ✅ |
 | `node scripts/frontend_test.js` | ✅ |
-| `cargo audit` | not re-run in the 2026-10 audit (dependencies unchanged except `tokio` now also used by `pfm-service`) |
+| Dependency audit | ✅ no known vulnerabilities (section 8) |
 | Security checklist | ✅ (this document) |

@@ -10,10 +10,12 @@ pub mod calendar;
 pub mod card_engine;
 pub mod category;
 pub mod credentials;
+pub mod date_limits;
 pub mod deposit_engine;
 pub mod export;
 pub mod fee_engine;
 pub mod import;
+pub mod input_limits;
 pub mod password;
 pub mod permission_engine;
 pub mod prefs;
@@ -35,6 +37,7 @@ pub use card_engine::{
 };
 pub use category::{Category, CategoryKind};
 pub use credentials::Credentials;
+pub use date_limits::{is_period_too_long, is_supported_date};
 pub use deposit_engine::{compute_interest, DailyBalance, InterestResult};
 pub use export::{
     cents_to_decimal, date_to_dmy, escape_csv_field, format_export_csv, ExportRow, EXPORT_HEADER,
@@ -47,8 +50,9 @@ pub use import::{
     detect_columns, parse_amount_str, parse_csv, parse_date_str, ColumnRole, DateFormat,
     DecimalSep, DedupKey, ImportProfile, ImportRow,
 };
+pub use input_limits::is_supported_amount;
 pub use password::ChangePassword;
-pub use permission_engine::{can_see, can_write, ShareEntry, ShareLevel};
+pub use permission_engine::{can_delete, can_see, can_write, ShareEntry, ShareLevel};
 pub use prefs::{is_valid_amount_color, UserPrefs};
 pub use recurrence::{
     EndType, PatternParts, Recurrence, RecurrenceMode, RecurrenceOccurrence, RecurrenceOverride,

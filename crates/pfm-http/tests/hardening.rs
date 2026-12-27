@@ -15,7 +15,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use pfm_config::{Argon2Config, Config, DatabaseConfig, Engine, RateLimitConfig, SecurityConfig};
 use pfm_http::{build_router, AppMode};
-use pfm_repo::{DbSettings, Storage};
+use pfm_repo::Storage;
 use pfm_service::PasswordService;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -59,21 +59,7 @@ struct World {
 
 async fn world_with(config: Arc<Config>) -> World {
     sqlx::any::install_default_drivers();
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-    storage
-        .migrate(&sqlx::migrate!("../../migrations"))
-        .await
-        .unwrap();
+    let storage = pfm_repo::testing::storage().await;
     let storage = Arc::new(storage);
     let app = build_router(Some(storage.clone()), config, AppMode::Normal, None, None).unwrap();
     World { app, storage }
@@ -88,7 +74,7 @@ impl World {
         let hash = PasswordService::new(64, 1, 1).hash(PASS).unwrap();
         sqlx::query(
             "INSERT INTO users (id, username, email, password_hash, role, active, locale, \
-             default_currency, created_at) VALUES ($1, $2, $3, $4, $5, 1, 'en', 'EUR', \
+             default_currency, created_at) VALUES (?, ?, ?, ?, ?, 1, 'en', 'EUR', \
              '2025-01-01T00:00:00Z')",
         )
         .bind(id)
@@ -634,7 +620,7 @@ async fn import_profiles_list_only_shows_visible_accounts() {
     let acct = owner.simple_account("Owner account").await;
     sqlx::query(
         "INSERT INTO import_profiles (id, account_id, bank_name, delimiter, date_format, \
-         decimal_sep, auto_cat, skip_dup, created_at) VALUES ('p1', $1, 'SecretBank', ';', \
+         decimal_sep, auto_cat, skip_dup, created_at) VALUES ('p1', ?, 'SecretBank', ';', \
          'dmy', ',', 0, 0, '2026-01-01T00:00:00Z')",
     )
     .bind(&acct)
@@ -1090,4 +1076,510 @@ async fn admin_category_list_is_not_flooded_with_private_items() {
         )
         .await;
     assert_eq!(s, StatusCode::OK);
+}
+
+/// The gross rate is bounded on create and update; 0 clears it on a current
+/// account.
+#[tokio::test]
+async fn interest_rate_is_validated() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    for bad in [-1, 10_001] {
+        let (s, v) = c
+            .account("Bad", "current", json!({"rate_pct_bps": bad}))
+            .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+    let (s, v) = c
+        .account("Good", "current", json!({"rate_pct_bps": 200}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let uri = format!("/api/accounts/{}", v["id"].as_str().unwrap());
+    let interest = format!("{uri}/deposit/interest?from=2026-01-01&to=2026-01-31");
+
+    let (s, v) = c.json("GET", &interest, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // 1000.00 at 2 % for 31 days = 1.70 gross, 0.44 withheld.
+    assert_eq!(v["gross_cents"], 170);
+    assert_eq!(v["net_cents"], 126);
+
+    let (s, _) = c.json("PUT", &uri, Some(json!({"rate_pct_bps": -5}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, v) = c.json("PUT", &uri, Some(json!({"rate_pct_bps": 0}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = c.json("GET", &interest, None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+// ─── Resource exhaustion by an authenticated user ─────────────────────────────
+
+/// The column map was expanded to a vector sized by its largest key.
+#[tokio::test]
+async fn import_column_index_is_bounded() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let acct = c.simple_account("Main").await;
+    for key in ["1000", "99999999999", "18446744073709551615"] {
+        let (s, v) = c
+            .json(
+                "POST",
+                "/api/import/preview",
+                Some(json!({
+                    "account_id": acct, "bank_name": "b",
+                    "csv_content": "Data;Importo\n15/01/2026;-1,00",
+                    "col_map": {"0": "date", "1": "amount", key: "other"}
+                })),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{key}: {v}");
+    }
+    let (s, v) = c
+        .json(
+            "POST",
+            "/api/import/preview",
+            Some(json!({
+                "account_id": acct, "bank_name": "b",
+                "csv_content": "Data;Importo\n15/01/2026;-1,00",
+                "col_map": {"0": "date", "1": "amount"}
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Periods are walked day by day: both the dates and the length are bounded.
+#[tokio::test]
+async fn date_ranges_are_bounded() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let acct = c.simple_account("Main").await;
+    for path in ["/api/transactions", "/api/stats"] {
+        for (from, to) in [
+            ("0001-01-01", "2026-01-01"),
+            ("2026-01-01", "9999-12-31"),
+            ("1900-01-01", "2200-12-31"),
+        ] {
+            let (s, v) = c
+                .json(
+                    "GET",
+                    &format!("{path}?account={acct}&from={from}&to={to}"),
+                    None,
+                )
+                .await;
+            assert!(s.is_client_error(), "{path} {from}..{to}: {s} {v}");
+        }
+        let (s, v) = c
+            .json(
+                "GET",
+                &format!("{path}?account={acct}&from=2000-01-01&to=2027-12-31"),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+    }
+    let (s, _) = c
+        .account("Ancient", "current", json!({"start_date": "0001-01-01"}))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+// ─── Password change: throttling and audit ────────────────────────────────────
+
+async fn try_password_change(c: &mut Client, current: &str) -> (StatusCode, Value) {
+    c.json(
+        "PUT",
+        "/api/auth/password",
+        Some(json!({"current_password": current, "new_password": "another-long-password"})),
+    )
+    .await
+}
+
+/// Whoever holds an open session could try the current password without limit
+/// and without leaving a trace.
+#[tokio::test]
+async fn password_change_guessing_is_throttled_and_audited() {
+    let w = world_with(config(3)).await;
+    w.add_user("u1", "alice", "user").await;
+    w.add_user("u2", "bob", "user").await;
+    let mut first = w.login("alice").await;
+    let mut second = w.login("alice").await;
+
+    // The allowance belongs to the user, not to the session.
+    for i in 0..3 {
+        let c = if i == 1 { &mut second } else { &mut first };
+        let (s, v) = try_password_change(c, &format!("guess-{i}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "errors.incorrect_password");
+    }
+    // Past the limit even the right password is refused, on every session.
+    for c in [&mut first, &mut second] {
+        let (s, v) = try_password_change(c, PASS).await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert_eq!(v["code"], "errors.rate_limited");
+    }
+
+    let (failed,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'password_change_failed' \
+         AND actor_user_id = 'u1' AND entity_id = 'u1' AND ip = '203.0.113.9'",
+    )
+    .fetch_one(w.storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed, 3);
+
+    // Nobody else is affected.
+    let mut bob = w.login("bob").await;
+    let (s, v) = try_password_change(&mut bob, PASS).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+/// The two allowances are separate: failed logins must not stop the owner from
+/// changing the password, and a throttled change must not block a login.
+#[tokio::test]
+async fn password_change_and_login_allowances_are_separate() {
+    let w = world_with(config(2)).await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    for _ in 0..2 {
+        let (s, v) = try_password_change(&mut c, "wrong-password").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    let (s, _) = try_password_change(&mut c, PASS).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    w.login("alice").await; // second and last login allowed in the window
+
+    w.add_user("u2", "bob", "user").await;
+    let mut bob = w.login("bob").await;
+    let mut other = w.client();
+    let mut last = StatusCode::OK;
+    for _ in 0..3 {
+        last = other
+            .send(
+                "POST",
+                "/api/auth/login",
+                Some(json!({"username": "bob", "password": "wrong-password"})),
+            )
+            .await
+            .0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let (s, v) = try_password_change(&mut bob, PASS).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+/// Requests refused by validation never reach the password check, so they must
+/// not use up the allowance.
+#[tokio::test]
+async fn password_change_validation_does_not_consume_the_allowance() {
+    let w = world_with(config(1)).await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let (s, v) = try_password_change(&mut c, &"x".repeat(1000)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["code"], "errors.validation");
+    let (s, v) = try_password_change(&mut c, PASS).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+// ─── Same limits on creation and update ───────────────────────────────────────
+
+const HUGE: i64 = 100_000_000_001;
+
+/// Send `base` with each bad field in turn to both the creation and the update
+/// endpoint: neither may accept it. The update carries the bad field alone.
+async fn refused_on_both(
+    c: &mut Client,
+    (create, base): (&str, &Value),
+    update: &str,
+    bad: &[(&str, Value)],
+) {
+    for (field, value) in bad {
+        let mut full = base.clone();
+        full[*field] = value.clone();
+        let mut only = json!({});
+        only[*field] = value.clone();
+        for (method, uri, body) in [("POST", create, full), ("PUT", update, only)] {
+            let (s, v) = c.json(method, uri, Some(body)).await;
+            assert!(
+                s == StatusCode::BAD_REQUEST || s == StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {uri} accepted a bad {field}: {s}"
+            );
+            assert_eq!(v["code"], "errors.validation", "{method} {uri} {field}");
+        }
+    }
+}
+
+/// Create the valid resource and return its URI; it must also accept its own
+/// body as an update, so that the limits do not get in the way of an edit.
+async fn created(c: &mut Client, uri: &str, base: &Value, id: &str) -> String {
+    let (s, v) = c.json("POST", uri, Some(base.clone())).await;
+    assert_eq!(s, StatusCode::CREATED, "{uri}: {v}");
+    let uri = format!("{uri}/{}", v[id].as_str().unwrap());
+    let (s, v) = c.json("PUT", &uri, Some(base.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    uri
+}
+
+#[tokio::test]
+async fn account_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let base = json!({"name": "A", "kind": "current", "icon": "bi-bank",
+        "start_date": "2026-01-01", "start_balance_cents": 0});
+    let uri = created(&mut c, "/api/accounts", &base, "id").await;
+    let bad = [
+        ("name", json!("")),
+        ("name", json!("x".repeat(129))),
+        ("note", json!("x".repeat(1025))),
+        ("iban", json!("???")),
+        ("limit_cents", json!(HUGE)),
+        ("goal_cents", json!(i64::MAX)),
+        ("min_balance_cents", json!(i64::MIN)),
+    ];
+    refused_on_both(&mut c, ("/api/accounts", &base), &uri, &bad).await;
+
+    // Lengths are counted in characters, not bytes.
+    let (s, v) = c
+        .json("PUT", &uri, Some(json!({"name": "è".repeat(128)})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Spaced or lower-case IBANs are how people type them: normalised, not refused.
+#[tokio::test]
+async fn iban_is_normalised_on_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let (typed, stored) = (
+        "it60 x054 2811 1010 0000 0123 456",
+        "IT60X0542811101000000123456",
+    );
+    let (s, v) = c.account("A", "current", json!({"iban": typed})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["iban"], stored);
+
+    let uri = format!("/api/accounts/{}", c.simple_account("B").await);
+    let (s, v) = c.json("PUT", &uri, Some(json!({"iban": typed}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["iban"], stored);
+    // An empty value still clears it.
+    let (s, v) = c.json("PUT", &uri, Some(json!({"iban": ""}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["iban"].as_str().unwrap_or(""), "");
+}
+
+#[tokio::test]
+async fn transaction_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let acct = c.simple_account("A").await;
+    let base = json!({"account_id": acct, "date": "2026-01-05", "cents": -100});
+    let uri = created(&mut c, "/api/transactions", &base, "id").await;
+    let bad = [
+        ("description", json!("x".repeat(513))),
+        ("note", json!("x".repeat(1025))),
+        ("cents", json!(HUGE)),
+        ("cents", json!(i64::MIN)),
+    ];
+    refused_on_both(&mut c, ("/api/transactions", &base), &uri, &bad).await;
+
+    let mut long_key = base.clone();
+    long_key["client_id"] = json!("x".repeat(65));
+    let (s, _) = c.json("POST", "/api/transactions", Some(long_key)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn transfer_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let (a, b) = (c.simple_account("A").await, c.simple_account("B").await);
+    let base = json!({"from_account_id": a, "to_account_id": b, "date": "2026-01-05",
+        "cents": 100});
+    let uri = created(&mut c, "/api/transfers", &base, "pair_id").await;
+    let bad = [
+        ("description", json!("x".repeat(513))),
+        ("note", json!("x".repeat(1025))),
+        ("cents", json!(HUGE)),
+        ("cents", json!(i64::MIN)),
+    ];
+    refused_on_both(&mut c, ("/api/transfers", &base), &uri, &bad).await;
+}
+
+/// One recurrence with an absurd amount used to make the balance and the
+/// statistics of its account overflow, for everyone sharing it.
+#[tokio::test]
+async fn recurrence_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let acct = c.simple_account("A").await;
+    let base = json!({"description": "rent", "category_id": "cat-fallback-out", "kind": "out",
+        "amount_cents": -80000, "account_id": acct, "end_type": "count", "end_count": 3,
+        "pattern": "FREQ=MONTHLY;BYMONTHDAY=1", "first_date": "2099-03-01"});
+    let uri = created(&mut c, "/api/recurrences", &base, "id").await;
+    let bad = [
+        ("description", json!("x".repeat(513))),
+        ("note", json!("x".repeat(1025))),
+        ("amount_cents", json!(HUGE)),
+        ("amount_cents", json!(i64::MIN)),
+        ("pattern", json!("x".repeat(513))),
+        ("avg_n", json!(-1)),
+        ("avg_n", json!(1001)),
+        ("end_count", json!(0)),
+        ("end_count", json!(1_000_001)),
+    ];
+    refused_on_both(&mut c, ("/api/recurrences", &base), &uri, &bad).await;
+
+    // The amount of a single occurrence is another way in.
+    let one = format!("{uri}/overrides/2099-03-01");
+    for body in [
+        json!({"amount_cents": i64::MAX}),
+        json!({"amount_cents": -1, "description": "x".repeat(513)}),
+    ] {
+        let (s, _) = c.json("PUT", &one, Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let (s, v) = c
+        .json("PUT", &one, Some(json!({"amount_cents": -90000})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn fee_rule_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let rules = format!("/api/accounts/{}/rules", c.simple_account("A").await);
+    let base = json!({"name": "fee", "category_id": "cat-fallback-out",
+        "calc_type": "pct_end_balance", "value": 20, "is_annual": true, "cadence": "annual"});
+    let uri = created(&mut c, &rules, &base, "id").await;
+    let bad = [
+        ("name", json!("")),
+        ("name", json!("x".repeat(129))),
+        ("value", json!(HUGE)),
+        ("value", json!(10_001)), // more than 100 %
+        ("annual_cap_cents", json!(i64::MAX)),
+        ("cond_threshold", json!(i64::MIN)),
+    ];
+    refused_on_both(&mut c, (&rules, &base), &uri, &bad).await;
+
+    // The percentage ceiling cannot be dodged by switching the type afterwards.
+    let mut fixed = base.clone();
+    fixed["calc_type"] = json!("fixed");
+    fixed["value"] = json!(500_000);
+    let fixed_uri = created(&mut c, &rules, &fixed, "id").await;
+    let (s, _) = c
+        .json(
+            "PUT",
+            &fixed_uri,
+            Some(json!({"calc_type": "pct_end_balance"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn category_limits_apply_to_create_and_update() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let base = json!({"name": "Pets", "emoji": "🐶", "kind": "out"});
+    let uri = created(&mut c, "/api/categories", &base, "id").await;
+    let bad = [
+        ("name", json!("")),
+        ("name", json!("x".repeat(129))),
+        ("budget_cents", json!(HUGE)),
+        ("budget_cents", json!(i64::MIN)),
+    ];
+    refused_on_both(&mut c, ("/api/categories", &base), &uri, &bad).await;
+}
+
+/// A CSV must not bring in what the forms refuse. Amounts out of range are an
+/// error; a long description is the bank's doing, so it is shortened.
+#[tokio::test]
+async fn csv_import_respects_the_same_limits() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    let mut c = w.login("alice").await;
+    let acct = c.simple_account("A").await;
+    let import = |bank: &str, amount: &str, desc: &str| {
+        json!({"account_id": acct, "bank_name": bank, "delimiter": ";",
+            "col_map": {"0": "date", "1": "amount", "2": "description"},
+            "csv_content": format!("Data;Importo;Descrizione\n05/01/2026;{amount};{desc}\n")})
+    };
+    for (bank, amount) in [
+        ("bank", "1000000000,01"),
+        ("bank", "-92233720368547758,08"),
+        ("bank", "9223372036854775807"),
+        ("", "1,00"),
+    ] {
+        let (s, v) = c
+            .json(
+                "POST",
+                "/api/import/commit",
+                Some(import(bank, amount, "x")),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bank} {amount}: {v}");
+    }
+
+    let long = import("bank", "1,00", &"è".repeat(600));
+    // Importing it twice still recognises the row.
+    for _ in 0..2 {
+        let (s, v) = c
+            .json("POST", "/api/import/commit", Some(long.clone()))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT description FROM transactions")
+        .fetch_all(w.storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.chars().count(), 512);
+}
+
+// ─── Deleting an account ──────────────────────────────────────────────────────
+
+/// A write share lets a collaborator work on the account, not delete it with
+/// its whole history.
+#[tokio::test]
+async fn write_share_cannot_delete_the_account() {
+    let w = world().await;
+    w.add_user("u1", "alice", "user").await;
+    w.add_user("u2", "bob", "user").await;
+    w.add_user("u3", "root", "admin").await;
+    let mut alice = w.login("alice").await;
+    let mut bob = w.login("bob").await;
+    let acct = alice.simple_account("Joint").await;
+    let uri = format!("/api/accounts/{acct}");
+
+    for level in ["read", "write"] {
+        alice.share(&acct, "bob@example.com", level).await;
+        let (s, _) = bob.json("DELETE", &uri, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{level} share");
+    }
+    // The write share still does what it is for.
+    let (s, v) = bob.json("PUT", &uri, Some(json!({"note": "hi"}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, v) = alice.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (s, _) = alice.json("GET", &uri, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Admins keep their access to every account.
+    let other = format!("/api/accounts/{}", alice.simple_account("Old").await);
+    let mut root = w.login("root").await;
+    let (s, v) = root.json("DELETE", &other, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
 }

@@ -19,8 +19,8 @@ use std::collections::BTreeSet;
 use chrono::NaiveDate;
 use pfm_domain::{
     all_due_cycles, can_see, can_write, charge_amount, cycle_fee_amount, cycle_for_date,
-    next_business_day_in, Account, AccountKind, AccountRule, Cycle, PeriodMetrics, Role,
-    Transaction,
+    is_period_too_long, next_business_day_in, Account, AccountKind, AccountRule, Cycle,
+    PeriodMetrics, Role, Transaction,
 };
 use pfm_repo::{
     AccountRulesRepo, AccountsRepo, RecurrencesRepo, SharesRepo, SqlxAccountRulesRepo,
@@ -218,6 +218,9 @@ impl CardService {
         to: NaiveDate,
         today: NaiveDate,
     ) -> Result<Vec<CardChargeForecast>, CardError> {
+        if is_period_too_long(from, to) {
+            return Err(CardError::Validation("period too long".into()));
+        }
         let is_admin = self
             .users
             .get_by_id(actor_id)
@@ -251,6 +254,9 @@ impl CardService {
         else {
             return Ok(Vec::new());
         };
+        if !self.owner_may_settle(card).await? {
+            return Ok(Vec::new());
+        }
         let closing_day = card.closing_day.unwrap_or(charge_day);
         if !(1..=28).contains(&closing_day) || !(1..=28).contains(&charge_day) {
             return Ok(Vec::new());
@@ -269,7 +275,7 @@ impl CardService {
             .list_for_account(&card.id)
             .await
             .map_err(|e| internal(&e))?;
-        let recs: Vec<_> = self
+        let all_recs: Vec<_> = self
             .recs
             .list_for_account(&card.id)
             .await
@@ -277,6 +283,17 @@ impl CardService {
             .into_iter()
             .filter(|r| r.active && r.linked_account_id.is_none())
             .collect();
+        let mut recs = Vec::with_capacity(all_recs.len());
+        for rec in all_recs {
+            if self
+                .recurrences
+                .owner_may_post(&rec)
+                .await
+                .map_err(|e| internal(&e))?
+            {
+                recs.push(rec);
+            }
+        }
 
         let mut out = Vec::new();
         for cycle in all_due_cycles(closing_day, charge_day, to, effective_start) {
@@ -427,6 +444,25 @@ impl CardService {
         }
     }
 
+    /// Whether the card's owner can still write to its backing account. Checked
+    /// whenever a settlement runs without an authorised request on both
+    /// accounts: a card must stop debiting an account once the share it relied
+    /// on is revoked or downgraded.
+    async fn owner_may_settle(&self, card: &Account) -> Result<bool, CardError> {
+        let Some(backing_id) = card.primary_account_id.as_deref() else {
+            return Ok(false);
+        };
+        match self
+            .accounts
+            .get_by_id(backing_id)
+            .await
+            .map_err(|e| CardError::Internal(e.to_string()))?
+        {
+            Some(backing) => self.check_access(&card.owner_id, &backing, true).await,
+            None => Ok(false),
+        }
+    }
+
     /// Load an account by id and enforce the actor's access.
     async fn load_checked(
         &self,
@@ -548,6 +584,20 @@ impl CardService {
             if card.charge_day.is_none() || card.primary_account_id.is_none() {
                 continue;
             }
+            match self.owner_may_settle(card).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        "card catch-up: {} skipped, its owner cannot write to the backing account",
+                        card.id
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("card catch-up: {} ({}): {}", card.name, card.id, e);
+                    continue;
+                }
+            }
             let result = self._catch_up_internal(card, as_of, false).await;
             match result {
                 Ok(outcome) => {
@@ -569,7 +619,9 @@ impl CardService {
 
     /// Delta settlement: recompute only the cycles affected by transaction
     /// writes on the card. Called internally by `TransactionService` after
-    /// insert/update/delete. No permission check (the write already verified access).
+    /// insert/update/delete. The write already verified the actor's access to the
+    /// card; the backing account is touched only while the card's owner can still
+    /// write to it (otherwise this does nothing).
     pub async fn settle_delta(
         &self,
         card_id: &str,
@@ -579,6 +631,16 @@ impl CardService {
         backing_id: &str,
         affected_dates: &[NaiveDate],
     ) -> Result<(), CardError> {
+        let card = self
+            .accounts
+            .get_by_id(card_id)
+            .await
+            .map_err(|e| CardError::Internal(e.to_string()))?
+            .ok_or(CardError::AccountNotFound)?;
+        if !self.owner_may_settle(&card).await? {
+            return Ok(());
+        }
+
         let closing_day = days.closing_day;
         let charge_day = days.charge_day;
         // Use the earliest raw transaction as effective start so that

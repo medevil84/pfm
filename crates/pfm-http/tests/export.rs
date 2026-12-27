@@ -9,7 +9,6 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use pfm_config::{Config, DatabaseConfig, Engine, SecurityConfig};
-use pfm_repo::{DbSettings, Storage};
 use pfm_service::{
     AccountService, AuthService, BulkService, CardService, CategoryService, DepositService,
     ExportService, FeeRuleService, ImpersonationService, ImportService, PasswordService,
@@ -49,23 +48,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     };
     let config = Arc::new(config);
 
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
     let pool_owned = pool.clone();
@@ -81,7 +64,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u1', $1, 'test@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u1', ?, 'test@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(TEST_USER)
     .bind(&hash)
@@ -91,7 +74,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u2', $1, 'other@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u2', ?, 'other@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(OTHER_USER)
     .bind(&hash)
@@ -102,7 +85,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     // u3: shared user (can see u1's account)
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u3', $1, 'shared@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u3', ?, 'shared@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind("shareduser")
     .bind(&hash)
@@ -349,8 +332,9 @@ async fn seed_tx(
 ) {
     sqlx::query(
         "INSERT INTO transactions (id, client_id, account_id, date, cents, description, category_id, created_by, created_at, updated_at)
-         VALUES ($1, $1, $2, $3, $4, $5, NULL, 'u1', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
+         VALUES (?, ?, ?, ?, ?, ?, NULL, 'u1', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')",
     )
+    .bind(id)
     .bind(id)
     .bind(account)
     .bind(date)

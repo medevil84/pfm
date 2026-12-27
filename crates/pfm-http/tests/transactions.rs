@@ -9,7 +9,6 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use pfm_config::{Config, DatabaseConfig, Engine, SecurityConfig};
-use pfm_repo::{DbSettings, Storage};
 use pfm_service::VirtualAccountService;
 use pfm_service::{
     AccountService, AuthService, BulkService, CardService, CategoryService, DepositService,
@@ -50,23 +49,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     };
     let config = Arc::new(config);
 
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
     let pool_owned = pool.clone();
@@ -88,7 +71,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u1', $1, 'test@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u1', ?, 'test@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(TEST_USER)
     .bind(&hash)
@@ -99,7 +82,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     // u2: second user (regular, no shares) for permission tests
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u2', $1, 'other@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u2', ?, 'other@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(OTHER_USER)
     .bind(&hash)
@@ -616,11 +599,11 @@ async fn update_transaction_account_locked_for_special_rows() {
     for (column, sql) in [
         (
             "pair_id",
-            "UPDATE transactions SET pair_id = 'pair-1' WHERE id = $1",
+            "UPDATE transactions SET pair_id = 'pair-1' WHERE id = ?",
         ),
         (
             "import_hash",
-            "UPDATE transactions SET import_hash = 'hash-1' WHERE id = $1",
+            "UPDATE transactions SET import_hash = 'hash-1' WHERE id = ?",
         ),
     ] {
         let tx_id = create_tx_on(&app, &session, &csrf, &from).await;
@@ -663,7 +646,7 @@ async fn register_flags_rows_with_locked_account() {
     let acc = create_account(&app, &session, &csrf).await;
     let plain = create_tx_on(&app, &session, &csrf, &acc).await;
     let locked = create_tx_on(&app, &session, &csrf, &acc).await;
-    sqlx::query("UPDATE transactions SET pair_id = 'pair-x' WHERE id = $1")
+    sqlx::query("UPDATE transactions SET pair_id = 'pair-x' WHERE id = ?")
         .bind(&locked)
         .execute(&pool)
         .await
@@ -1068,14 +1051,14 @@ async fn register_large_dataset() {
 
         sqlx::query(
             "INSERT INTO transactions (id, client_id, account_id, date, cents, description, created_by, created_at, updated_at)
-             VALUES ($1, $6, $2, $3, $4, $5, 'u1', '2024-06-01T00:00:00Z', '2024-06-01T00:00:00Z')",
+             VALUES (?, ?, ?, ?, ?, ?, 'u1', '2024-06-01T00:00:00Z', '2024-06-01T00:00:00Z')",
         )
         .bind(format!("tx-{i:04}"))
+        .bind(format!("bulk-{i:04}"))
         .bind(&account_id)
         .bind(&date)
         .bind(cents)
         .bind(format!("tx {i}"))
-        .bind(format!("bulk-{i:04}"))
         .execute(&pool)
         .await
         .unwrap();
@@ -1350,12 +1333,11 @@ async fn double_send_same_client_id_is_idempotent() {
     assert_eq!(cents1, cents2, "amount must be unchanged");
 
     // Verify exactly one row exists in the database.
-    let row_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM transactions WHERE client_id = $1")
-            .bind(client_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let row_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions WHERE client_id = ?")
+        .bind(client_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         row_count.0, 1,
         "exactly one row must exist for the client_id"

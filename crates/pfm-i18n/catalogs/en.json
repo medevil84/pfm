@@ -30,7 +30,7 @@
   "errors.no_backing_account": "Account has no backing account",
   "errors.no_rate_set": "Account has no rate set",
   "errors.not_a_card": "Account is not a card",
-  "errors.not_a_deposit": "Account is not a deposit",
+  "errors.not_a_deposit": "Account does not bear interest",
   "errors.not_authenticated": "Not authenticated",
   "errors.not_found": "Endpoint not found",
   "errors.not_impersonating": "Not currently impersonating",

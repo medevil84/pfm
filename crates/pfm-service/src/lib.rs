@@ -64,6 +64,11 @@ use pfm_domain::{AuditAction, AuditEvent, ChangePassword, Credentials, User, Use
 use pfm_repo::{SqlxAuthRepo, Storage};
 use thiserror::Error;
 
+/// Whether a database error message reports a duplicate key (SQLite / MariaDB).
+pub(crate) fn is_unique_violation(msg: &str) -> bool {
+    msg.contains("UNIQUE") || msg.contains("Duplicate entry")
+}
+
 /// Error type for authentication and preference operations.
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -286,6 +291,12 @@ impl AuthService {
             .verify_async(&cmd.current_password, &user.password_hash)
             .await?;
         if !verified {
+            let event = AuditEvent::new(AuditAction::PasswordChangeFailed)
+                .with_actor(user_id)
+                .with_entity("user", user_id)
+                .with_ip(ip.unwrap_or_default())
+                .with_user_agent(user_agent.unwrap_or_default());
+            let _ = self.repo.log(&event).await;
             return Err(AuthError::IncorrectPassword);
         }
 

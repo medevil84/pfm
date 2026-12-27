@@ -8,7 +8,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::NaiveDate;
 
 use pfm_domain::{Cadence, CalcType, CondBase, CondOp};
 use pfm_service::{RuleCreateCmd, RulePreview, RuleRangeCmd, RuleUpdateCmd};
@@ -20,6 +19,9 @@ use crate::dto::{
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::{
+    check_cents, check_cents_opt, check_len, check_len_opt, parse_date, MAX_NAME_LEN,
+};
 
 /// Build the spending-rule routes router.
 pub fn rule_routes() -> Router<Arc<AppState>> {
@@ -31,11 +33,6 @@ pub fn rule_routes() -> Router<Arc<AppState>> {
         )
         .route("/accounts/{id}/rules/{rid}/generate", post(generate_rule))
         .route("/accounts/{id}/rules/preview", post(preview_rules))
-}
-
-fn parse_date(s: &str) -> Result<NaiveDate, ApiError> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))
 }
 
 fn to_range_cmd(from: Option<&str>, to: Option<&str>) -> Result<RuleRangeCmd, ApiError> {
@@ -51,6 +48,10 @@ fn to_range_cmd(from: Option<&str>, to: Option<&str>) -> Result<RuleRangeCmd, Ap
 }
 
 fn to_create_cmd(req: &RuleCreateRequest) -> Result<RuleCreateCmd, ApiError> {
+    check_len(&req.name, MAX_NAME_LEN, "name")?;
+    check_cents(req.value)?;
+    check_cents_opt(&req.annual_cap_cents)?;
+    check_cents_opt(&req.cond_threshold)?;
     let calc_type = CalcType::parse(&req.calc_type).ok_or_else(|| {
         ApiError::with_args(
             StatusCode::BAD_REQUEST,
@@ -105,6 +106,10 @@ fn to_create_cmd(req: &RuleCreateRequest) -> Result<RuleCreateCmd, ApiError> {
 }
 
 fn to_update_cmd(req: &RuleUpdateRequest) -> Result<RuleUpdateCmd, ApiError> {
+    check_len_opt(&req.name, MAX_NAME_LEN, "name", false)?;
+    check_cents_opt(&req.value)?;
+    check_cents_opt(&req.annual_cap_cents.flatten())?;
+    check_cents_opt(&req.cond_threshold.flatten())?;
     let calc_type = req
         .calc_type
         .as_deref()

@@ -250,7 +250,11 @@ pub fn generate_occurrences_in(
         Err(_) => return Vec::new(),
     };
 
+    // `limit` stops the search for the next match after a fixed number of
+    // steps: a pattern that never matches (e.g. February 30th) would otherwise
+    // walk thousands of years on every call.
     let rset = RRuleSet::new(dt_start)
+        .limit()
         .rrule(validated)
         .after(after_dt)
         .before(before_dt);
@@ -1433,6 +1437,36 @@ mod tests {
             let result = generate_occurrences(&s, from, to);
             // Every result must be on the 31st
             prop_assert!(result.iter().all(|o| o.date.day() == 31));
+        }
+    }
+
+    /// A pattern that matches no date yields nothing (and the search ends).
+    #[test]
+    fn never_matching_patterns_terminate() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        for pattern in [
+            "FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30",
+            "FREQ=WEEKLY;BYDAY=MO;BYSETPOS=5",
+            "FREQ=MONTHLY;BYMONTH=2;BYMONTHDAY=30",
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+        ] {
+            let parts = crate::PatternParts::from_rrule(pattern).unwrap();
+            let spec = RecurrenceSpec {
+                frequency: parts.frequency,
+                interval: parts.interval,
+                by_monthday: parts.by_monthday,
+                by_weekday: parts.by_weekday,
+                by_setpos: parts.by_setpos,
+                by_month: parts.by_month,
+                weekend_policy: WeekendPolicy::Create,
+                first_date: d("2026-01-01"),
+                end: EndSpec::Never,
+                amount: AmountMode::Fixed { amount_cents: 1 },
+            };
+            let started = std::time::Instant::now();
+            let occ = generate_occurrences(&spec, d("2026-01-01"), d("2027-01-01"));
+            eprintln!("{pattern}: {:?}", started.elapsed());
+            assert!(occ.is_empty(), "{pattern}");
         }
     }
 }

@@ -15,7 +15,6 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use pfm_config::{Config, DatabaseConfig, Engine, SecurityConfig};
-use pfm_repo::{DbSettings, Storage};
 use pfm_service::{
     AccountService, AuthService, BulkService, CardService, CategoryService, DepositService,
     ExportService, FeeRuleService, ImpersonationService, ImportService, PasswordService,
@@ -71,23 +70,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
     };
     let config = Arc::new(config);
 
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
     let pool_owned = pool.clone();
@@ -101,7 +84,7 @@ async fn build_test_router() -> (Router, Arc<AppState>, sqlx::AnyPool) {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u1', $1, 'test@example.com', $2, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+         VALUES ('u1', ?, 'test@example.com', ?, 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
     )
     .bind(TEST_USER)
     .bind(&hash)
@@ -248,7 +231,7 @@ fn authed_get(uri: &str, session: &str) -> Request<Body> {
 }
 
 async fn count_transactions(pool: &sqlx::AnyPool, account_id: &str) -> i64 {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE account_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE account_id = ?")
         .bind(account_id)
         .fetch_one(pool)
         .await

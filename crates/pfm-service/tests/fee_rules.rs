@@ -11,7 +11,7 @@
 
 use chrono::NaiveDate;
 use pfm_domain::{Cadence, CalcType, CondBase, CondOp, FeeRow, Transaction};
-use pfm_repo::{DbSettings, Engine, SqlxTransactionsRepo, Storage, TransactionsRepo};
+use pfm_repo::{SqlxTransactionsRepo, Storage, TransactionsRepo};
 use pfm_service::{FeeRuleService, RuleCreateCmd, RuleRangeCmd};
 
 const OWNER: &str = "u1";
@@ -25,23 +25,7 @@ fn d(s: &str) -> NaiveDate {
 async fn setup() -> (FeeRuleService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -107,7 +91,7 @@ async fn seed_tx(pool: &sqlx::AnyPool, id: &str, date: &str, cents: i64) {
     sqlx::query(
         "INSERT INTO transactions \
          (id, client_id, account_id, date, cents, description, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(id)
@@ -116,6 +100,7 @@ async fn seed_tx(pool: &sqlx::AnyPool, id: &str, date: &str, cents: i64) {
     .bind(cents)
     .bind("seed")
     .bind(OWNER)
+    .bind("2024-01-01T00:00:00Z")
     .bind("2024-01-01T00:00:00Z")
     .execute(pool)
     .await

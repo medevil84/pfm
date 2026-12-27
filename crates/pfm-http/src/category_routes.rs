@@ -16,7 +16,7 @@ use crate::dto::{CategoryCreateRequest, CategoryDto, CategoryUpdateRequest};
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
-use crate::validate::check_emoji;
+use crate::validate::{check_cents_opt, check_emoji, check_len, check_len_opt, MAX_NAME_LEN};
 
 /// Build the category routes router.
 pub fn category_routes() -> Router<Arc<AppState>> {
@@ -40,6 +40,8 @@ fn to_create_cmd(req: &CategoryCreateRequest) -> Result<CategoryCreateCmd, ApiEr
     })?;
 
     check_emoji(&req.emoji)?;
+    check_len(&req.name, MAX_NAME_LEN, "name")?;
+    check_cents_opt(&req.budget_cents)?;
 
     Ok(CategoryCreateCmd {
         name: req.name.clone(),
@@ -53,6 +55,8 @@ fn to_update_cmd(req: &CategoryUpdateRequest) -> Result<CategoryUpdateCmd, ApiEr
     if let Some(emoji) = req.emoji.as_deref() {
         check_emoji(emoji)?;
     }
+    check_len_opt(&req.name, MAX_NAME_LEN, "name", false)?;
+    check_cents_opt(&req.budget_cents)?;
     Ok(CategoryUpdateCmd {
         name: req.name.clone(),
         emoji: req.emoji.clone(),

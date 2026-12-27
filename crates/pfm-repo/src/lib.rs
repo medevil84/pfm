@@ -27,6 +27,8 @@ pub mod recurrences;
 pub mod setup;
 pub mod shares;
 pub mod tags;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod transactions;
 
 pub use account_rules::{AccountRulesRepo, SqlxAccountRulesRepo};
@@ -37,7 +39,7 @@ pub use dialect::Dialect;
 pub use holidays::{CalendarInfo, HolidaysRepo, SqlxHolidaysRepo};
 pub use import_profiles::{ImportProfilesRepo, SqlxImportProfilesRepo};
 pub use overrides::{OverridesRepo, SqlxOverridesRepo};
-pub use pool::{DbSettings, Storage};
+pub use pool::{DbSettings, Storage, MARIADB_MIGRATIONS, SQLITE_MIGRATIONS};
 pub use recurrences::{RecurrencesRepo, SqlxRecurrencesRepo};
 pub use setup::{SetupCompleteData, SetupRepo, SqlxSetupRepo};
 pub use shares::{SharesRepo, SqlxSharesRepo};

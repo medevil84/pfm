@@ -10,7 +10,7 @@
 //!     different spend yield different charges (cycle N+1 bills cycle N).
 
 use chrono::NaiveDate;
-use pfm_repo::{DbSettings, Engine, SqlxTransactionsRepo, Storage, TransactionsRepo};
+use pfm_repo::{SqlxTransactionsRepo, Storage, TransactionsRepo};
 use pfm_service::{CardCycleDays, CardService};
 
 const OWNER: &str = "u1";
@@ -25,23 +25,7 @@ fn d(s: &str) -> NaiveDate {
 async fn setup() -> (CardService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -66,7 +50,7 @@ async fn setup() -> (CardService, Storage) {
     sqlx::query(
         "INSERT INTO accounts (id, owner_id, name, kind, start_date, start_balance_cents,
               limit_cents, charge_day, primary_account_id, active, created_at)
-         VALUES ('acc-card', 'u1', 'plastic', 'card', '2024-01-01', 0, $1, 5, 'acc-backing', 1, '2024-01-01T00:00:00Z')",
+         VALUES ('acc-card', 'u1', 'plastic', 'card', '2024-01-01', 0, ?, 5, 'acc-backing', 1, '2024-01-01T00:00:00Z')",
     )
     .bind(LIMIT)
     .execute(pool)
@@ -82,14 +66,16 @@ async fn seed_raw(pool: &sqlx::AnyPool, id: &str, date: &str, cents: i64) {
     sqlx::query(
         "INSERT INTO transactions \
          (id, client_id, account_id, date, cents, description, created_by, created_at, updated_at) \
-         VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $7)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(id)
     .bind(id)
     .bind(CARD)
     .bind(date)
     .bind(cents)
     .bind("raw")
     .bind(OWNER)
+    .bind("2024-01-01T00:00:00Z")
     .bind("2024-01-01T00:00:00Z")
     .execute(pool)
     .await
@@ -332,7 +318,7 @@ async fn weekend_closing_credit_stays_in_its_own_cycle() {
     assert_eq!((leg.date, leg.cents), (d("2026-01-02"), 30_000));
 
     // Legacy row: credit dated on the Sunday.
-    sqlx::query("UPDATE transactions SET date = '2026-01-04' WHERE id = $1")
+    sqlx::query("UPDATE transactions SET date = '2026-01-04' WHERE id = ?")
         .bind(&leg.id)
         .execute(pool)
         .await
@@ -389,4 +375,62 @@ async fn forecast_lists_unsettled_cycles() {
         .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].spend_cents, 15_000);
+}
+
+/// A card settling on someone else's account stops touching it once its owner
+/// loses write access there: scheduler, delta and forecast alike.
+#[tokio::test]
+async fn revoked_backing_account_is_no_longer_debited() {
+    let (svc, storage) = setup().await;
+    let pool = storage.pool();
+    for sql in [
+        "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
+         VALUES ('u2', 'collab', 'c@example.com', 'x', 'user', 1, 'en', 'USD', '2024-01-01T00:00:00Z')",
+        "UPDATE accounts SET owner_id = 'u2' WHERE id = 'acc-card'",
+        "INSERT INTO account_shares (id, account_id, user_id, level, created_at)
+         VALUES ('s1', 'acc-backing', 'u2', 'write', '2024-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    let debits = || async {
+        let row: (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions WHERE account_id = 'acc-backing'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        row
+    };
+
+    seed_raw(pool, "r1", "2024-02-10", -15_000).await;
+    assert_eq!(svc.catch_up_all(d("2024-03-05")).await, 1);
+    assert_eq!(debits().await, (1, -15_000));
+
+    sqlx::query("DELETE FROM account_shares")
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_raw(pool, "r2", "2024-03-10", -7_000).await;
+    seed_raw(pool, "r3", "2024-02-11", -1_000).await;
+    assert_eq!(svc.catch_up_all(d("2024-04-05")).await, 0);
+    svc.settle_delta(
+        CARD,
+        CardCycleDays {
+            closing_day: 5,
+            charge_day: 5,
+        },
+        d("2024-01-01"),
+        d("2024-03-05"),
+        BACKING,
+        &[d("2024-02-11")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(debits().await, (1, -15_000));
+
+    let forecast = svc
+        .forecast("u2", d("2024-03-01"), d("2024-12-31"), d("2024-03-06"))
+        .await
+        .unwrap();
+    assert!(forecast.is_empty(), "{forecast:?}");
 }

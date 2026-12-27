@@ -73,7 +73,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
     }
 
     async fn get_calendar(&self, code: &str) -> Result<Option<CalendarInfo>, sqlx::Error> {
-        let row = sqlx::query("SELECT code, name FROM holiday_calendars WHERE code = $1")
+        let row = sqlx::query("SELECT code, name FROM holiday_calendars WHERE code = ?")
             .bind(code)
             .fetch_optional(&self.pool)
             .await?;
@@ -81,7 +81,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
     }
 
     async fn create_calendar(&self, code: &str, name: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT INTO holiday_calendars (code, name, created_at) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO holiday_calendars (code, name, created_at) VALUES (?, ?, ?)")
             .bind(code)
             .bind(name)
             .bind(chrono::Utc::now().to_rfc3339())
@@ -91,9 +91,9 @@ impl HolidaysRepo for SqlxHolidaysRepo {
     }
 
     async fn rename_calendar(&self, code: &str, name: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE holiday_calendars SET name = $2 WHERE code = $1")
-            .bind(code)
+        sqlx::query("UPDATE holiday_calendars SET name = ? WHERE code = ?")
             .bind(name)
+            .bind(code)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -101,11 +101,11 @@ impl HolidaysRepo for SqlxHolidaysRepo {
 
     async fn delete_calendar(&self, code: &str) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM holiday_rules WHERE calendar_code = $1")
+        sqlx::query("DELETE FROM holiday_rules WHERE calendar_code = ?")
             .bind(code)
             .execute(&mut *tx)
             .await?;
-        let res = sqlx::query("DELETE FROM holiday_calendars WHERE code = $1")
+        let res = sqlx::query("DELETE FROM holiday_calendars WHERE code = ?")
             .bind(code)
             .execute(&mut *tx)
             .await?;
@@ -114,7 +114,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
     }
 
     async fn users_using(&self, code: &str) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_prefs WHERE holiday_calendar = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_prefs WHERE holiday_calendar = ?")
             .bind(code)
             .fetch_one(&self.pool)
             .await
@@ -123,7 +123,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
     async fn rules(&self, code: &str) -> Result<Vec<RuleParts>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT label, kind, month, day, offset_days, weekday, nth, observance, on_date \
-             FROM holiday_rules WHERE calendar_code = $1 ORDER BY sort_order, id",
+             FROM holiday_rules WHERE calendar_code = ? ORDER BY sort_order, id",
         )
         .bind(code)
         .fetch_all(&self.pool)
@@ -133,7 +133,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
 
     async fn replace_rules(&self, code: &str, rules: &[RuleParts]) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM holiday_rules WHERE calendar_code = $1")
+        sqlx::query("DELETE FROM holiday_rules WHERE calendar_code = ?")
             .bind(code)
             .execute(&mut *tx)
             .await?;
@@ -141,7 +141,7 @@ impl HolidaysRepo for SqlxHolidaysRepo {
             sqlx::query(
                 "INSERT INTO holiday_rules \
                  (id, calendar_code, sort_order, label, kind, month, day, offset_days, weekday, nth, observance, on_date) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(code)

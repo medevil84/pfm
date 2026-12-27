@@ -8,7 +8,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::NaiveDate;
 
 use pfm_domain::{CategoryKind, EndType, RecurrenceMode, WeekendPolicy};
 use pfm_service::{OverrideCmd, RecurrenceCreateCmd, RecurrenceUpdateCmd, StaleAction};
@@ -20,6 +19,10 @@ use crate::dto::{
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::{
+    check_len_opt, check_range, parse_date, validate_tx_fields, MAX_AVG_N, MAX_END_COUNT,
+    MAX_PATTERN_LEN,
+};
 
 /// Build the recurrence routes router.
 pub fn recurrence_routes() -> Router<Arc<AppState>> {
@@ -39,12 +42,35 @@ pub fn recurrence_routes() -> Router<Arc<AppState>> {
         .route("/recurrences/{id}/overrides/{date}", put(set_override))
 }
 
-fn parse_date(s: &str) -> Result<NaiveDate, ApiError> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))
+/// Limits shared by creation and update; `None` = not sent.
+fn check_fields(
+    description: &Option<String>,
+    note: &Option<String>,
+    amount_cents: Option<i64>,
+    pattern: &Option<String>,
+    avg_n: Option<i64>,
+    end_count: Option<i64>,
+) -> Result<(), ApiError> {
+    validate_tx_fields(description, note, amount_cents)?;
+    check_len_opt(pattern, MAX_PATTERN_LEN, "pattern", false)?;
+    if let Some(n) = avg_n {
+        check_range(n, 0..=MAX_AVG_N, "avg_n")?;
+    }
+    if let Some(n) = end_count {
+        check_range(n, 1..=MAX_END_COUNT, "end_count")?;
+    }
+    Ok(())
 }
 
 fn to_create_cmd(req: &RecurrenceCreateRequest) -> Result<RecurrenceCreateCmd, ApiError> {
+    check_fields(
+        &Some(req.description.clone()),
+        &req.note,
+        Some(req.amount_cents),
+        &Some(req.pattern.clone()),
+        req.avg_n,
+        req.end_count,
+    )?;
     let kind = CategoryKind::parse(&req.kind).ok_or_else(|| {
         ApiError::with_args(
             StatusCode::BAD_REQUEST,
@@ -110,6 +136,14 @@ fn to_create_cmd(req: &RecurrenceCreateRequest) -> Result<RecurrenceCreateCmd, A
 }
 
 fn to_update_cmd(req: &RecurrenceUpdateRequest) -> Result<RecurrenceUpdateCmd, ApiError> {
+    check_fields(
+        &req.description,
+        &req.note,
+        req.amount_cents,
+        &req.pattern,
+        req.avg_n,
+        req.end_count.flatten(),
+    )?;
     let weekend = req
         .weekend
         .as_deref()
@@ -305,6 +339,7 @@ async fn set_override(
     Json(body): Json<OverrideRequest>,
 ) -> Result<Json<OverrideDto>, ApiError> {
     let date = parse_date(&date)?;
+    validate_tx_fields(&body.description, &None, Some(body.amount_cents))?;
     let cmd = OverrideCmd {
         amount_cents: body.amount_cents,
         description: body.description.clone(),

@@ -131,7 +131,7 @@ impl AccountsRepo for SqlxAccountsRepo {
 
         // Place the new account at the end of the owner's list.
         let max_row = sqlx::query(
-            "SELECT COALESCE(MAX(sort_order), -1) AS m FROM accounts WHERE owner_id = $1",
+            "SELECT COALESCE(MAX(sort_order), -1) AS m FROM accounts WHERE owner_id = ?",
         )
         .bind(owner_id)
         .fetch_one(&self.pool)
@@ -143,7 +143,7 @@ impl AccountsRepo for SqlxAccountsRepo {
              (id, owner_id, name, kind, icon, note, iban, currency, start_date, \
               start_balance_cents, limit_cents, charge_day, closing_day, primary_account_id, \
               rate_pct_bps, goal_cents, min_balance_cents, active, created_at, sort_order) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(owner_id)
@@ -178,7 +178,7 @@ impl AccountsRepo for SqlxAccountsRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<Account>, sqlx::Error> {
-        let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = $1");
+        let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -188,7 +188,7 @@ impl AccountsRepo for SqlxAccountsRepo {
 
     async fn list_by_owner(&self, owner_id: &str) -> Result<Vec<Account>, sqlx::Error> {
         let sql = format!(
-            "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE owner_id = $1 ORDER BY sort_order ASC, name ASC"
+            "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE owner_id = ? ORDER BY sort_order ASC, name ASC"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(owner_id)
@@ -205,12 +205,13 @@ impl AccountsRepo for SqlxAccountsRepo {
         let admin_flag = if is_admin { "1" } else { "0" };
         let sql = format!(
             "SELECT {ACCOUNT_COLUMNS} FROM accounts \
-             WHERE owner_id = $1 \
-                OR id IN (SELECT account_id FROM account_shares WHERE user_id = $1) \
-                OR $2 = '1' \
+             WHERE owner_id = ? \
+                OR id IN (SELECT account_id FROM account_shares WHERE user_id = ?) \
+                OR ? = '1' \
              ORDER BY sort_order ASC, name ASC"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(user_id)
             .bind(user_id)
             .bind(admin_flag)
             .fetch_all(&self.pool)
@@ -221,13 +222,12 @@ impl AccountsRepo for SqlxAccountsRepo {
     async fn update(&self, account: &Account) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE accounts SET \
-             name = $2, kind = $3, icon = $4, note = $5, iban = $6, currency = $7, \
-             start_date = $8, start_balance_cents = $9, limit_cents = $10, charge_day = $11, \
-             closing_day = $12, primary_account_id = $13, rate_pct_bps = $14, goal_cents = $15, \
-             min_balance_cents = $16, active = $17, sort_order = $18 \
-             WHERE id = $1",
+             name = ?, kind = ?, icon = ?, note = ?, iban = ?, currency = ?, \
+             start_date = ?, start_balance_cents = ?, limit_cents = ?, charge_day = ?, \
+             closing_day = ?, primary_account_id = ?, rate_pct_bps = ?, goal_cents = ?, \
+             min_balance_cents = ?, active = ?, sort_order = ? \
+             WHERE id = ?",
         )
-        .bind(&account.id)
         .bind(&account.name)
         .bind(account.kind.as_str())
         .bind(&account.icon)
@@ -245,13 +245,14 @@ impl AccountsRepo for SqlxAccountsRepo {
         .bind(account.min_balance_cents)
         .bind(int_bool(account.active))
         .bind(account.sort_order)
+        .bind(&account.id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM accounts WHERE id = $1")
+        let result = sqlx::query("DELETE FROM accounts WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -259,13 +260,12 @@ impl AccountsRepo for SqlxAccountsRepo {
     }
 
     async fn referenced_as_primary(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query(
-            "SELECT 1 FROM accounts WHERE primary_account_id = $1 AND id <> $2 LIMIT 1",
-        )
-        .bind(id)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row =
+            sqlx::query("SELECT 1 FROM accounts WHERE primary_account_id = ? AND id <> ? LIMIT 1")
+                .bind(id)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.is_some())
     }
 
@@ -283,7 +283,7 @@ impl AccountsRepo for SqlxAccountsRepo {
         from_account_id: &str,
         to_account_id: &str,
     ) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("UPDATE transactions SET account_id = $1 WHERE account_id = $2")
+        let result = sqlx::query("UPDATE transactions SET account_id = ? WHERE account_id = ?")
             .bind(to_account_id)
             .bind(from_account_id)
             .execute(&self.pool)
@@ -292,7 +292,7 @@ impl AccountsRepo for SqlxAccountsRepo {
     }
 
     async fn has_transactions(&self, account_id: &str) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query("SELECT 1 FROM transactions WHERE account_id = $1 LIMIT 1")
+        let row = sqlx::query("SELECT 1 FROM transactions WHERE account_id = ? LIMIT 1")
             .bind(account_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -301,7 +301,7 @@ impl AccountsRepo for SqlxAccountsRepo {
 
     async fn reorder_batch(&self, updates: &[(String, i64)]) -> Result<(), sqlx::Error> {
         for (id, order) in updates {
-            sqlx::query("UPDATE accounts SET sort_order = $1 WHERE id = $2")
+            sqlx::query("UPDATE accounts SET sort_order = ? WHERE id = ?")
                 .bind(order)
                 .bind(id)
                 .execute(&self.pool)
@@ -317,11 +317,11 @@ impl AccountsRepo for SqlxAccountsRepo {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE accounts \
-             SET last_settled_date = $2 \
-             WHERE id = $1",
+             SET last_settled_date = ? \
+             WHERE id = ?",
         )
-        .bind(account_id)
         .bind(date_iso(date))
+        .bind(account_id)
         .execute(&self.pool)
         .await?;
         Ok(())

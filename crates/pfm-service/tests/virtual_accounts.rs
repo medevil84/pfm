@@ -12,7 +12,7 @@
 //!     balances; the piggy totals are already contained in them, so they must
 //!     never be added on top.
 
-use pfm_repo::{DbSettings, Engine, RegisterFilters, Storage};
+use pfm_repo::{RegisterFilters, Storage};
 use pfm_service::{TransactionService, VirtualAccountService, VirtualError};
 
 const OWNER: &str = "u1";
@@ -27,23 +27,7 @@ const PIG2: &str = "pig2";
 async fn setup() -> (VirtualAccountService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -97,7 +81,7 @@ async fn seed_tx(
     sqlx::query(
         "INSERT INTO transactions \
          (id, client_id, account_id, date, cents, description, vacct_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(format!("seed-{id}"))
@@ -107,6 +91,7 @@ async fn seed_tx(
     .bind("seed")
     .bind(vacct)
     .bind(OWNER)
+    .bind("2023-01-01T00:00:00Z")
     .bind("2023-01-01T00:00:00Z")
     .execute(pool)
     .await

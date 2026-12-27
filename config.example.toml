@@ -5,7 +5,7 @@
 #
 #   PFM_SERVER__PORT=9000
 #   PFM_DATABASE__ENGINE=mariadb
-#   PFM_DATABASE__MARIADB__URL="mysql://user:pass@localhost:3306/pfm"
+#   PFM_DATABASE__MARIADB_URL="mysql://user:pass@localhost:3306/pfm"
 #
 # Precedence (highest wins): environment > file > built-in defaults.
 # Point at a non-default file with the `PFM_CONFIG` environment variable.
@@ -29,7 +29,7 @@ sqlite_apply_pragmas = true
 # SQLite connections are file-locked; keep this at 1 for a single process.
 sqlite_max_connections = 1
 
-# --- MariaDB / MySQL (used when engine = "mariadb") ---
+# --- MariaDB (used when engine = "mariadb") ---
 # A full connection URL, e.g. "mysql://user:pass@localhost:3306/pfm".
 # mariadb_url = "mysql://root:secret@127.0.0.1:3306/pfm"
 # mariadb_max_connections = 10
@@ -101,6 +101,7 @@ iterations = 3
 parallelism = 4
 
 # --- Login brute-force throttling (per ip + username) ---
+# Password changes get the same allowance per user, counted separately.
 [security.rate_limit_login]
 # Max attempts allowed within a window.
 per_min = 5

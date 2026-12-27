@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use pfm_domain::{
-    can_see, can_write, generate_occurrences_in, Account, CategoryKind, EndType, PatternParts,
-    RealOccurrence, Recurrence, RecurrenceMode, RecurrenceOccurrence, RecurrenceOverride,
-    RecurrenceSpec, Role, Transaction, WeekendPolicy,
+    can_see, can_write, generate_occurrences_in, is_period_too_long, Account, CategoryKind,
+    EndType, PatternParts, RealOccurrence, Recurrence, RecurrenceMode, RecurrenceOccurrence,
+    RecurrenceOverride, RecurrenceSpec, Role, Transaction, WeekendPolicy,
 };
 use pfm_repo::{
     AccountsRepo, OverridesRepo, RecurrencesRepo, SharesRepo, SqlxAccountsRepo, SqlxAuthRepo,
@@ -25,6 +25,10 @@ use pfm_repo::{
     TransactionsRepo, UsersRepo,
 };
 use thiserror::Error;
+
+/// Most past occurrences a single create/update may register (a daily rule
+/// started more than 13 years ago).
+const MAX_BACKFILL: usize = 5_000;
 
 #[derive(Debug, Error)]
 pub enum RecurrenceError {
@@ -261,6 +265,70 @@ impl RecurrenceService {
         Ok(())
     }
 
+    /// Whether the rule's owner can still write to the account(s) the rule posts
+    /// on. Checked whenever rows are generated without a user request: a rule
+    /// must stop posting once the share it relied on is revoked or downgraded.
+    pub(crate) async fn owner_may_post(&self, rec: &Recurrence) -> Result<bool, RecurrenceError> {
+        for id in std::iter::once(&rec.account_id).chain(rec.linked_account_id.as_ref()) {
+            let account = self
+                .accounts
+                .get_by_id(id)
+                .await
+                .map_err(|e| RecurrenceError::Internal(e.to_string()))?;
+            match account {
+                Some(a) if self.check_access(&rec.owner_id, &a, true).await? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The actor must be able to write to the account `rec` is linked to, if any.
+    async fn ensure_linked_writable(
+        &self,
+        actor_id: &str,
+        rec: &Recurrence,
+    ) -> Result<(), RecurrenceError> {
+        match rec.linked_account_id.as_deref() {
+            Some(linked) => self.load_account_checked(actor_id, linked, true).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The actor must be able to write to every account an update of `rec` is
+    /// about to touch: the ones it posts on, and the ones that hold its
+    /// registered rows (they may live on a previously linked account).
+    async fn ensure_rows_writable(
+        &self,
+        actor_id: &str,
+        rec: &Recurrence,
+    ) -> Result<(), RecurrenceError> {
+        let mut ids: BTreeSet<String> = self
+            .transactions
+            .list_for_recurrence(&rec.id, None)
+            .await
+            .map_err(|e| RecurrenceError::Internal(e.to_string()))?
+            .into_iter()
+            .map(|t| t.account_id)
+            .collect();
+        ids.extend(rec.linked_account_id.clone());
+        for id in &ids {
+            self.load_account_checked(actor_id, id, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse a schedule whose past occurrences would flood the ledger. Run
+    /// before anything is written.
+    async fn ensure_backfill_bounded(&self, rec: &Recurrence) -> Result<(), RecurrenceError> {
+        if self.current_dates(rec).await?.len() > MAX_BACKFILL {
+            return Err(RecurrenceError::Validation(format!(
+                "the schedule generates more than {MAX_BACKFILL} past occurrences"
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `actor` may read the account at `account_id` (a missing account
     /// is simply not visible).
     async fn may_see_account(
@@ -406,6 +474,7 @@ impl RecurrenceService {
             created_at: String::new(),
             updated_at: String::new(),
         };
+        self.ensure_backfill_bounded(&rec).await?;
 
         let rec = self
             .recurrences
@@ -496,7 +565,9 @@ impl RecurrenceService {
                 .max()
                 .map_or(today - chrono::Duration::days(1), |d| d.min(today)),
         };
-        let created = if rec.active && mark < today {
+        // The mark also advances while the owner has no access: restoring the
+        // share does not back-fill the gap, like reactivating a paused rule.
+        let created = if rec.active && mark < today && self.owner_may_post(rec).await? {
             let from = (mark + chrono::Duration::days(1)).max(Self::schedule_from(rec));
             self.materialize_range(rec, &rec.owner_id, from, today)
                 .await?
@@ -766,11 +837,6 @@ impl RecurrenceService {
             self.load_account_checked(actor_id, &account_id, true)
                 .await?;
         }
-        if let Some(Some(linked)) = &cmd.linked_account_id {
-            if rec.linked_account_id.as_ref() != Some(linked) {
-                self.load_account_checked(actor_id, linked, true).await?;
-            }
-        }
         if let Some(Some(cat)) = &cmd.linked_category_id {
             if rec.linked_category_id.as_ref() != Some(cat) {
                 self.ensure_category_usable(actor_id, cat).await?;
@@ -778,6 +844,11 @@ impl RecurrenceService {
         }
 
         let old_amount = rec.amount_cents;
+        // The rule as it would be if this update did nothing but pause it.
+        let paused = Recurrence {
+            active: false,
+            ..rec.clone()
+        };
 
         if let Some(v) = &cmd.description {
             rec.description = v.clone();
@@ -826,12 +897,25 @@ impl RecurrenceService {
             rec.linked_category_id = v.clone();
         }
 
+        // The rule keeps posting on its linked account with its owner's rights,
+        // so whoever changes it must be able to write there too. Whoever only
+        // has the main account can still stop it: pause, unlink or delete.
+        if rec != paused {
+            self.ensure_linked_writable(actor_id, &rec).await?;
+        }
+
         Self::validate_end_fields(rec.end_type, rec.end_date, rec.end_count)?;
 
         if cmd.apply_to_existing && rec.mode != RecurrenceMode::Fixed {
             return Err(RecurrenceError::Validation(
                 "apply_to_existing requires a fixed-amount rule".into(),
             ));
+        }
+        if cmd.create_missing || cmd.apply_to_existing || cmd.stale_action != StaleAction::Keep {
+            self.ensure_rows_writable(actor_id, &rec).await?;
+        }
+        if cmd.create_missing && rec.active {
+            self.ensure_backfill_bounded(&rec).await?;
         }
 
         self.recurrences
@@ -1139,6 +1223,9 @@ impl RecurrenceService {
 
         self.load_account_checked(actor_id, &rec.account_id, false)
             .await?;
+        if is_period_too_long(from, to) {
+            return Err(RecurrenceError::Validation("period too long".into()));
+        }
 
         let confirmed = self.confirmed_map(id).await?;
         let real: Vec<RealOccurrence> = confirmed
@@ -1216,6 +1303,8 @@ impl RecurrenceService {
 
         self.load_account_checked(actor_id, &rec.account_id, true)
             .await?;
+        // The confirmed amount is posted on both legs of a transfer rule.
+        self.ensure_linked_writable(actor_id, &rec).await?;
 
         let saved = self
             .overrides

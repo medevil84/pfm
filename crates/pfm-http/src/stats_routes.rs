@@ -6,7 +6,6 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::NaiveDate;
 
 use pfm_repo::RegisterFilters;
 use pfm_service::StatsError;
@@ -17,6 +16,7 @@ use crate::dto::{
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::parse_date;
 
 /// Build the stats routes router.
 pub fn stats_routes() -> Router<Arc<AppState>> {
@@ -34,11 +34,6 @@ fn to_filters(params: &StatsQueryParams) -> RegisterFilters {
         text: None,
         vacct_included: Some(params.vacct_included.0.clone()),
     }
-}
-
-fn parse_date(value: &str) -> Result<NaiveDate, ApiError> {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))
 }
 
 /// `GET /stats?account&from&to&period&cat&vacct_included`

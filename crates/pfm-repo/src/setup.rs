@@ -71,7 +71,7 @@ fn now_rfc3339() -> String {
 #[async_trait]
 impl SetupRepo for SqlxSetupRepo {
     async fn is_initialized(&self) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query("SELECT value FROM setup_state WHERE key = 'initialized'")
+        let row = sqlx::query("SELECT value FROM setup_state WHERE `key` = 'initialized'")
             .fetch_optional(&self.pool)
             .await?;
         match row {
@@ -128,7 +128,7 @@ impl SetupRepo for SqlxSetupRepo {
                 .await?;
 
             // Clear the setup-state marker.
-            sqlx::query("DELETE FROM setup_state WHERE key = 'initialized'")
+            sqlx::query("DELETE FROM setup_state WHERE `key` = 'initialized'")
                 .execute(&mut *tx)
                 .await?;
 
@@ -156,7 +156,7 @@ impl SetupRepo for SqlxSetupRepo {
             sqlx::query(
                 "INSERT INTO users \
                  (id, username, email, password_hash, role, active, locale, default_currency, created_at) \
-                 VALUES ($1, $2, $3, $4, 'admin', 1, $5, $6, $7)",
+                 VALUES (?, ?, ?, ?, 'admin', 1, ?, ?, ?)",
             )
             .bind(&data.user_id)
             .bind(&data.username)
@@ -172,7 +172,7 @@ impl SetupRepo for SqlxSetupRepo {
             sqlx::query(
                 "INSERT INTO user_prefs \
                  (user_id, theme, show_sign, privacy, show_m_saldo, empty_days, show_future, rows_above, rows_below, rows_step) \
-                 VALUES ($1, 'system', 1, 0, 0, 0, 1, 2, 8, 1)",
+                 VALUES (?, 'system', 1, 0, 0, 0, 1, 2, 8, 1)",
             )
             .bind(&data.user_id)
             .execute(&mut *tx)
@@ -181,7 +181,7 @@ impl SetupRepo for SqlxSetupRepo {
             // Mark the setup as initialized.
             let setup_now = now_rfc3339();
             sqlx::query(
-                "INSERT INTO setup_state (key, value, updated_at) VALUES ('initialized', '1', $1)",
+                "INSERT INTO setup_state (`key`, value, updated_at) VALUES ('initialized', '1', ?)",
             )
             .bind(&setup_now)
             .execute(&mut *tx)

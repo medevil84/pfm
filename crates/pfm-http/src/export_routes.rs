@@ -7,7 +7,6 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use chrono::NaiveDate;
 
 use pfm_repo::RegisterFilters;
 use pfm_service::ExportError;
@@ -16,6 +15,7 @@ use crate::dto::RegisterQueryParams;
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::parse_date;
 
 /// Build the export routes router.
 pub fn export_routes() -> Router<Arc<AppState>> {
@@ -54,10 +54,8 @@ async fn export_handler(
     AuthUserId(user_id): AuthUserId,
     Query(params): Query<RegisterQueryParams>,
 ) -> Result<Response, ApiError> {
-    let from = NaiveDate::parse_from_str(&params.from, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
-    let to = NaiveDate::parse_from_str(&params.to, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("errors.invalid_date"))?;
+    let from = parse_date(&params.from)?;
+    let to = parse_date(&params.to)?;
 
     let filters = to_filters(&params);
     let account_id = params.account.as_deref().unwrap_or("");

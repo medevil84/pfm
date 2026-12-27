@@ -3,8 +3,9 @@
 
 use chrono::{Duration, NaiveDate};
 use pfm_domain::{
-    build_register, can_see, can_write, fee_horizon_in, generate_fees_in, Account, AccountKind,
-    FeePeriod, PeriodMetrics, RegisterResult, Role, Transaction, TransactionRow,
+    build_register, can_see, can_write, fee_horizon_in, generate_fees_in, is_period_too_long,
+    Account, AccountKind, FeePeriod, PeriodMetrics, RegisterResult, Role, Transaction,
+    TransactionRow,
 };
 use pfm_repo::{
     AccountRulesRepo, AccountsRepo, PrefsRepo, RegisterFilters, SharesRepo, SqlxAccountRulesRepo,
@@ -246,24 +247,8 @@ impl TransactionService {
 
         // Idempotency: if the client sent a known client_id, return the
         // existing row instead of creating a duplicate.
-        if let Some(ref cid) = cmd.client_id {
-            if let Some(existing) = self
-                .transactions
-                .find_by_client_id(cid)
-                .await
-                .map_err(|e| TransactionError::Internal(e.to_string()))?
-            {
-                // Idempotent retry only when the stored row is the same
-                // request (same account). `client_id` is unique database-wide:
-                // handing back a row that lives on a different account would
-                // disclose it to whoever guesses / learns its id.
-                if existing.account_id != cmd.account_id {
-                    return Err(TransactionError::Validation(
-                        "client_id already in use".into(),
-                    ));
-                }
-                return Ok(existing);
-            }
+        if let Some(existing) = self.already_created(cmd).await? {
+            return Ok(existing);
         }
 
         // Use the client-provided id for idempotency, or generate a random UUID
@@ -294,11 +279,19 @@ impl TransactionService {
             updated_at: String::new(),
         };
 
-        let created = self
-            .transactions
-            .create(&tx)
-            .await
-            .map_err(|e| TransactionError::Internal(e.to_string()))?;
+        let created = match self.transactions.create(&tx).await {
+            Ok(created) => created,
+            Err(e) => {
+                let msg = e.to_string();
+                // The same request, sent twice at once, got there first.
+                if crate::is_unique_violation(&msg) {
+                    if let Some(existing) = self.already_created(cmd).await? {
+                        return Ok(existing);
+                    }
+                }
+                return Err(TransactionError::Internal(msg));
+            }
+        };
 
         // Trigger card settlement delta if the account is a credit card.
         if let Some(ref acc) = self
@@ -314,6 +307,31 @@ impl TransactionService {
         }
 
         Ok(created)
+    }
+
+    /// The transaction a repeated request (same `client_id`) already created.
+    async fn already_created(
+        &self,
+        cmd: &TransactionCreateCmd,
+    ) -> Result<Option<Transaction>, TransactionError> {
+        let Some(client_id) = &cmd.client_id else {
+            return Ok(None);
+        };
+        let existing = self
+            .transactions
+            .find_by_client_id(client_id)
+            .await
+            .map_err(|e| TransactionError::Internal(e.to_string()))?;
+        // Idempotency only makes sense for a retry of the *same* request (same
+        // account). `client_id` is unique database-wide: handing back a row that
+        // lives on a different account would disclose it to whoever guesses /
+        // learns its id.
+        match existing {
+            Some(row) if row.account_id != cmd.account_id => Err(TransactionError::Validation(
+                "client_id already in use".into(),
+            )),
+            other => Ok(other),
+        }
     }
 
     /// Fetch a single transaction, enforcing account-level access.
@@ -571,6 +589,9 @@ impl TransactionService {
         let account = self
             .get_account_checked(actor_id, account_id, false)
             .await?;
+        if is_period_too_long(from, to) {
+            return Err(TransactionError::Validation("period too long".into()));
+        }
 
         let prefs = self
             .users

@@ -125,6 +125,8 @@ impl Default for ServerConfig {
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     Sqlite,
+    // `mariadb` is the documented name; `maria_db` is what older builds required.
+    #[serde(rename = "mariadb", alias = "maria_db")]
     MariaDb,
 }
 
@@ -312,7 +314,8 @@ impl Default for Argon2Config {
 pub struct RateLimitConfig {
     /// Maximum login attempts allowed within a window, per (ip, username).
     /// The same window also caps one client address across *all* usernames at
-    /// six times this value, which stops password spraying.
+    /// six times this value, which stops password spraying. Password changes
+    /// get the same allowance per user, counted separately.
     pub per_min: u32,
     /// Length of the counting window, in seconds.
     pub window_s: u64,
@@ -510,6 +513,21 @@ mod ip_tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn documented_engine_names_are_accepted() {
+        let engine = |name: &str| {
+            figment::Figment::from(Serialized::defaults(Config::default()))
+                .merge(("database.engine", name))
+                .extract::<Config>()
+                .map(|c| c.database.engine)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(engine("sqlite").unwrap(), Engine::Sqlite);
+        assert_eq!(engine("mariadb").unwrap(), Engine::MariaDb);
+        assert_eq!(engine("maria_db").unwrap(), Engine::MariaDb);
+        assert!(engine("postgres").is_err());
     }
 
     #[test]

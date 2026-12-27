@@ -7,6 +7,10 @@ use sqlx::{AnyConnection, AnyPool};
 
 use crate::Engine;
 
+/// The two engines have separate files: see `migrations/mariadb/0022__schema.sql`.
+pub static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+pub static MARIADB_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations/mariadb");
+
 /// Engine-agnostic settings used to open a pool via [`Storage::connect`].
 ///
 /// Fields that do not apply to the selected engine are ignored. The
@@ -82,8 +86,12 @@ impl Storage {
         Ok(())
     }
 
-    /// Run a sqlx [`Migrator`](sqlx::migrate::Migrator) against this pool.
-    pub async fn migrate(&self, migrator: &sqlx::migrate::Migrator) -> Result<(), sqlx::Error> {
+    /// Bring the schema up to date with the migrations of the active engine.
+    pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        let migrator = match self.engine {
+            Engine::Sqlite => &SQLITE_MIGRATIONS,
+            Engine::MariaDb => &MARIADB_MIGRATIONS,
+        };
         migrator.run(&self.pool).await?;
         Ok(())
     }

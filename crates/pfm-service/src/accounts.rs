@@ -1,7 +1,7 @@
 //! Account use-cases: CRUD with type-specific validation and permission checks.
 
 use chrono::NaiveDate;
-use pfm_domain::{can_see, can_write, Account, AccountKind, Role};
+use pfm_domain::{can_delete, can_see, can_write, Account, AccountKind, Role};
 use pfm_repo::{
     AccountsRepo, AuditRepo, SharesRepo, SqlxAccountsRepo, SqlxAuthRepo, SqlxSharesRepo, Storage,
     UsersRepo,
@@ -178,7 +178,20 @@ impl AccountService {
         Ok(())
     }
 
+    /// Gross annual rate in basis points: 0 (no interest) to 100 %.
+    fn validate_rate(rate: Option<i64>) -> Result<(), AccountError> {
+        if let Some(r) = rate {
+            if !(0..=10_000).contains(&r) {
+                return Err(AccountError::Validation(
+                    "rate_pct_bps must be between 0 and 10000".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_create(kind: &AccountKind, cmd: &AccountCreateCmd) -> Result<(), AccountError> {
+        Self::validate_rate(cmd.rate_pct_bps)?;
         Self::validate_charge_day(cmd.charge_day)?;
         Self::validate_closing_day(cmd.closing_day)?;
         match kind {
@@ -216,6 +229,7 @@ impl AccountService {
         current: &Account,
         cmd: &AccountUpdateCmd,
     ) -> Result<(), AccountError> {
+        Self::validate_rate(cmd.rate_pct_bps)?;
         let charge = cmd.charge_day.or(current.charge_day);
         Self::validate_charge_day(charge)?;
         let closing = cmd.closing_day.or(current.closing_day);
@@ -428,7 +442,8 @@ impl AccountService {
             .map_err(|e| AccountError::Internal(e.to_string()))
     }
 
-    /// Delete an account. Blocked if another account references it as `primary_account_id`.
+    /// Delete an account: owner and admins only, whatever the shares. Blocked if
+    /// another account references it as `primary_account_id`.
     pub async fn delete(&self, actor_id: &str, account_id: &str) -> Result<(), AccountError> {
         let account = self
             .accounts
@@ -437,7 +452,13 @@ impl AccountService {
             .map_err(|e| AccountError::Internal(e.to_string()))?
             .ok_or(AccountError::NotFound)?;
 
-        if !self.check_access(actor_id, &account, true).await? {
+        let actor = self
+            .users
+            .get_by_id(actor_id)
+            .await
+            .map_err(|e| AccountError::Internal(e.to_string()))?
+            .ok_or_else(|| AccountError::Internal("actor not found".into()))?;
+        if !can_delete(actor.role, actor_id, &account.owner_id) {
             return Err(AccountError::Forbidden);
         }
 

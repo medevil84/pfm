@@ -1,4 +1,5 @@
-//! In-memory sliding-window rate limiter for login attempts.
+//! In-memory sliding-window rate limiter for password checks: login attempts
+//! and the current password asked for by a password change.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -57,6 +58,7 @@ impl Window {
 pub struct RateLimiter {
     by_key: Mutex<Window>,
     by_ip: Mutex<Window>,
+    by_user: Mutex<Window>,
     limit: u32,
     ip_limit: u32,
     window: Duration,
@@ -67,6 +69,7 @@ impl RateLimiter {
         Self {
             by_key: Mutex::new(Window::default()),
             by_ip: Mutex::new(Window::default()),
+            by_user: Mutex::new(Window::default()),
             limit,
             ip_limit: limit.saturating_mul(PER_IP_FACTOR),
             window,
@@ -89,6 +92,15 @@ impl RateLimiter {
         let now = Instant::now();
         let mut map = self.by_ip.lock().unwrap_or_else(|e| e.into_inner());
         map.hit(ip, self.ip_limit, now, self.window)
+    }
+
+    /// Budget for password changes, keyed on the signed-in user so that neither
+    /// more sessions nor more addresses buy extra guesses. It is tracked apart
+    /// from logins: failed logins cannot use it up, nor the other way round.
+    pub fn check_password_change(&self, user_id: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.by_user.lock().unwrap_or_else(|e| e.into_inner());
+        map.hit(user_id, self.limit, now, self.window)
     }
 }
 

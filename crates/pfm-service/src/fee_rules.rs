@@ -226,6 +226,12 @@ impl FeeRuleService {
         if rule.value < 0 {
             return Err(FeeRuleError::Validation("value must be >= 0".into()));
         }
+        // Percentages are in basis points: more than 100 % is a typo.
+        if rule.calc_type != CalcType::Fixed && rule.value > 10_000 {
+            return Err(FeeRuleError::Validation(
+                "a percentage value must be at most 10000 basis points".into(),
+            ));
+        }
         if rule.charge_day > 31 {
             return Err(FeeRuleError::Validation(
                 "charge_day must be between 0 and 31".into(),

@@ -18,7 +18,7 @@ use pfm_http::{build_router_with_setup_token, setup_guard::SetupGuardService, Ap
 
 /// The one-time setup token the tests pretend the operator was shown.
 const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
-use pfm_repo::{DbSettings, Storage};
+use pfm_repo::Storage;
 use pfm_service::{PasswordService, SetupCompleteParams, SetupService};
 use sqlx::Row;
 use tower::ServiceExt;
@@ -47,19 +47,7 @@ fn test_config() -> Arc<Config> {
 /// Connect to an in-memory SQLite DB and run all migrations.
 async fn test_storage() -> Arc<Storage> {
     sqlx::any::install_default_drivers();
-    let storage = Storage::connect(&DbSettings {
-        engine: pfm_repo::Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.unwrap();
+    let storage = pfm_repo::testing::storage().await;
     Arc::new(storage)
 }
 
@@ -409,7 +397,7 @@ async fn complete_setup_marks_state_initialized() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
 
     // Verify setup_state row.
-    let value: String = sqlx::query("SELECT value FROM setup_state WHERE key = 'initialized'")
+    let value: String = sqlx::query("SELECT value FROM setup_state WHERE `key` = 'initialized'")
         .fetch_one(storage.pool())
         .await
         .unwrap()
@@ -431,7 +419,7 @@ async fn atomicity_failed_complete_leaves_no_partial_data() {
 
     sqlx::query(
         "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
-         VALUES ('u1', 'admin', 'existing@example.com', $1, 'admin', 1, 'it', 'EUR', '2025-01-01T00:00:00Z')",
+         VALUES ('u1', 'admin', 'existing@example.com', ?, 'admin', 1, 'it', 'EUR', '2025-01-01T00:00:00Z')",
     )
     .bind(&hash)
     .execute(storage.pool())
@@ -565,20 +553,15 @@ async fn completion_triggers_shutdown_notification() {
         Some(notify_clone),
     );
 
-    // Spawn a task that waits for the notification with a timeout.
-    let notify_wait = Arc::clone(&notify);
-    let shutdown_fired = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), notify_wait.notified())
-            .await
-            .is_ok()
-    });
-
     // Trigger completion.
     let (status, body) = send(&app, req("POST", "/api/setup/complete", complete_body())).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
 
-    // Wait for the shutdown notification.
-    let fired = shutdown_fired.await.unwrap();
+    // `notify_one` keeps the notification for a later waiter: start the clock
+    // only now, or a slow password hash on a busy machine eats the timeout.
+    let fired = tokio::time::timeout(Duration::from_secs(5), notify.notified())
+        .await
+        .is_ok();
     assert!(fired, "shutdown notification should have been triggered");
 }
 

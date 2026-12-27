@@ -18,6 +18,7 @@ use crate::dto::{
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::{check_len, MAX_NAME_LEN};
 
 /// Build the import routes router.
 pub fn import_routes() -> Router<Arc<AppState>> {
@@ -26,6 +27,10 @@ pub fn import_routes() -> Router<Arc<AppState>> {
         .route("/import/commit", axum::routing::post(commit))
         .route("/import/profiles", get(list_profiles).post(create_profile))
 }
+
+/// Highest number of columns a `col_map` may describe. The map is expanded to
+/// a vector sized by its largest index, so the index must be bounded.
+const MAX_IMPORT_COLUMNS: usize = 1_000;
 
 /// Convert an `ImportRequest` into an `ImportParams`, parsing the optional
 /// enum fields.
@@ -53,6 +58,7 @@ fn to_params(req: &ImportRequest) -> Result<ImportParams, ApiError> {
         None => DateFormat::Dmy, // default
     };
 
+    check_len(&req.bank_name, MAX_NAME_LEN, "bank_name")?;
     let decimal_sep = match &req.decimal_sep {
         Some(ds) => DecimalSep::try_from(ds).ok_or_else(|| {
             ApiError::with_args(
@@ -66,11 +72,7 @@ fn to_params(req: &ImportRequest) -> Result<ImportParams, ApiError> {
 
     let col_map = match &req.col_map {
         Some(map) => {
-            let mut roles = Vec::new();
-            // Find the max key to size the vec.
-            let max_idx = map.keys().filter_map(|k| k.parse::<usize>().ok()).max();
-            let len = max_idx.map(|m| m + 1).unwrap_or(0);
-            roles.resize(len, ColumnRole::Other);
+            let mut roles: Vec<ColumnRole> = Vec::new();
             for (k, v) in map {
                 let idx = k.parse::<usize>().map_err(|_| {
                     ApiError::with_args(
@@ -79,6 +81,13 @@ fn to_params(req: &ImportRequest) -> Result<ImportParams, ApiError> {
                         format!("col_map key '{k}' is not a number"),
                     )
                 })?;
+                if idx >= MAX_IMPORT_COLUMNS {
+                    return Err(ApiError::with_args(
+                        StatusCode::BAD_REQUEST,
+                        "errors.validation",
+                        format!("col_map key '{k}' is too large"),
+                    ));
+                }
                 let role = ColumnRole::try_from(v).ok_or_else(|| {
                     ApiError::with_args(
                         StatusCode::BAD_REQUEST,
@@ -86,12 +95,10 @@ fn to_params(req: &ImportRequest) -> Result<ImportParams, ApiError> {
                         format!("invalid col_map role '{v}'"),
                     )
                 })?;
-                if idx < roles.len() {
-                    roles[idx] = role;
-                } else {
+                if idx >= roles.len() {
                     roles.resize(idx + 1, ColumnRole::Other);
-                    roles[idx] = role;
                 }
+                roles[idx] = role;
             }
             Some(roles)
         }
@@ -171,6 +178,7 @@ async fn create_profile(
     AuthUserId(user_id): AuthUserId,
     Json(body): Json<CreateProfileRequest>,
 ) -> Result<Json<ImportProfileDto>, ApiError> {
+    check_len(&body.bank_name, MAX_NAME_LEN, "bank_name")?;
     let profile = pfm_domain::ImportProfile {
         id: String::new(),
         account_id: body.account_id.clone(),

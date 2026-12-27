@@ -16,6 +16,8 @@ pub enum AuditAction {
     Logout,
     /// A password change.
     PasswordChanged,
+    /// A password change refused because the current password was wrong.
+    PasswordChangeFailed,
     /// An admin created a user.
     UserCreated,
     /// An admin updated a user (role, active, etc.).
@@ -48,6 +50,7 @@ impl AuditAction {
             AuditAction::LoginFailed => "login_failed",
             AuditAction::Logout => "logout",
             AuditAction::PasswordChanged => "password_changed",
+            AuditAction::PasswordChangeFailed => "password_change_failed",
             AuditAction::UserCreated => "user_created",
             AuditAction::UserUpdated => "user_updated",
             AuditAction::UserDeleted => "user_deleted",
@@ -69,6 +72,7 @@ impl AuditAction {
             "login_failed" => AuditAction::LoginFailed,
             "logout" => AuditAction::Logout,
             "password_changed" => AuditAction::PasswordChanged,
+            "password_change_failed" => AuditAction::PasswordChangeFailed,
             "user_created" => AuditAction::UserCreated,
             "user_updated" => AuditAction::UserUpdated,
             "user_deleted" => AuditAction::UserDeleted,

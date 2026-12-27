@@ -178,8 +178,12 @@ pub fn parse_date_str(s: &str, fmt: DateFormat) -> Result<NaiveDate, String> {
         })
         .collect();
 
-    NaiveDate::parse_from_str(&normalized, fmt.chrono_fmt())
-        .map_err(|e| format!("invalid date '{s}': {e}"))
+    let date = NaiveDate::parse_from_str(&normalized, fmt.chrono_fmt())
+        .map_err(|e| format!("invalid date '{s}': {e}"))?;
+    if !crate::date_limits::is_supported_date(date) {
+        return Err(format!("date '{s}' is out of range"));
+    }
+    Ok(date)
 }
 
 /// Parse an amount string to signed cents.
@@ -273,7 +277,11 @@ pub fn parse_amount_str(s: &str, sep: DecimalSep) -> Result<i64, String> {
     };
 
     let frac_val: i64 = frac_str.parse().unwrap_or(0);
-    Ok(sign * (int_val * 100 + frac_val))
+    int_val
+        .checked_mul(100)
+        .and_then(|c| c.checked_add(frac_val))
+        .map(|c| sign * c)
+        .ok_or_else(|| format!("amount out of range '{s}'"))
 }
 
 // ─── Column-detection heuristic ────────────────────────────────────────────────
@@ -488,6 +496,14 @@ pub fn parse_csv(
         };
 
         let cents = match parse_amount_str(&fields[amount_idx], dec_sep) {
+            Ok(c) if !crate::is_supported_amount(c) => {
+                return Err(format!(
+                    "line {} (line_no={}): amount out of range '{}'",
+                    line_no + 2,
+                    line_no,
+                    fields[amount_idx]
+                ))
+            }
             Ok(c) => c,
             Err(e) => return Err(format!("line {} (line_no={}): {e}", line_no + 2, line_no)),
         };

@@ -12,24 +12,11 @@ use chrono::{DateTime, Utc};
 
 use sqlx::Row;
 
-use pfm_repo::{DbSettings, Engine, Storage};
-
 #[tokio::test]
 async fn any_driver_string_datetime_and_int_bool_roundtrip() {
     sqlx::any::install_default_drivers();
 
-    let settings = DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".to_string()),
-        sqlite_apply_pragmas: true,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    };
-    let storage = Storage::connect(&settings).await.expect("connect :memory:");
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrate");
+    let storage = pfm_repo::testing::storage().await;
     let pool = storage.pool();
 
     let ts: DateTime<Utc> = "2026-09-03T12:34:56Z".parse().expect("parse ts");
@@ -39,7 +26,7 @@ async fn any_driver_string_datetime_and_int_bool_roundtrip() {
     sqlx::query(
         "INSERT INTO users \
          (id, username, email, password_hash, role, active, locale, default_currency, last_seen_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind("probe-user")
     .bind("probe")
@@ -58,7 +45,7 @@ async fn any_driver_string_datetime_and_int_bool_roundtrip() {
     // Read the whole row using only Any-driver-supported kinds: String + i64.
     let row = sqlx::query(
         "SELECT username, email, role, active, locale, default_currency, last_seen_at, created_at \
-         FROM users WHERE id = $1",
+         FROM users WHERE id = ?",
     )
     .bind("probe-user")
     .fetch_one(pool)

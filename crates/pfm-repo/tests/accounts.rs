@@ -2,30 +2,19 @@
 
 use chrono::NaiveDate;
 use pfm_domain::{Account, AccountKind};
-use pfm_repo::{AccountsRepo, DbSettings, Engine, SqlxAccountsRepo, Storage};
+use pfm_repo::{AccountsRepo, SqlxAccountsRepo, Storage};
 
 async fn setup() -> (Storage, SqlxAccountsRepo) {
     sqlx::any::install_default_drivers();
 
-    let settings = DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".to_string()),
-        sqlite_apply_pragmas: true,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    };
-    let storage = Storage::connect(&settings).await.expect("connect");
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrate");
+    let storage = pfm_repo::testing::storage().await;
 
     // Insert a test user for the FK.
     let pool = storage.pool();
     sqlx::query(
         "INSERT INTO users \
          (id, username, email, password_hash, role, active, locale, default_currency, last_seen_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind("test-user")
     .bind("testuser")

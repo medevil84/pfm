@@ -321,6 +321,9 @@ function canWrite(a) {
   const lvl = shareLevel(a);
   return lvl === null ? true : lvl === 'write';
 }
+/* Eliminare il conto spetta al titolare (e agli amministratori): la condivisione
+   in scrittura non basta. Il server applica la stessa regola. */
+const canDeleteAccount = a => !!a && (isAdmin() || a.owner_id === S.user?.id);
 const visibleAccounts = () => S.accounts.filter(canSee);
 const writableAccounts = () => S.accounts.filter(canWrite);
 const canWriteCurrent = () => S.accountId === 'all'
@@ -354,6 +357,9 @@ const sideTotal = () => visibleAccounts()
 const netWorth = () => visibleAccounts()
   .filter(a => a.kind !== 'virtual')
   .reduce((s, a) => s + balReal(a.id), 0);
+
+/* Conti che maturano interessi: i depositi e i conti correnti con un tasso impostato. */
+const bearsInterest = a => a?.kind === 'deposit' || (a?.kind === 'current' && a.rate_pct_bps > 0);
 
 function cssVar(n) { return getComputedStyle(document.body).getPropertyValue(n).trim(); }
 
@@ -906,7 +912,7 @@ function renderKPIs() {
       <div class="k-s">${futuro ? t('kpi.after_forecast') : t('kpi.actual_value')}</div>
     </div>`;
 
-  if (a && a.kind === 'deposit') {
+  if (bearsInterest(a)) {
     const it = S.interest?.[a.id] || null;
     html += `
       <div class="kpi">
@@ -1561,14 +1567,14 @@ async function setAccount(id) {
   renderSidebarAccounts();
   renderRegTitle();
   await refreshRegister();
-  loadInterestIfDeposit();
+  loadInterest();
 }
 
 /* Il KPI degli interessi vive su un endpoint separato: lo chiedo solo quando
-   il conto selezionato è un deposito, e ridisegno i KPI al ritorno. */
-function loadInterestIfDeposit() {
+   il conto selezionato matura interessi, e ridisegno i KPI al ritorno. */
+function loadInterest() {
   const a = S.accountId === 'all' ? null : acct(S.accountId);
-  if (!a || a.kind !== 'deposit') return;
+  if (!bearsInterest(a)) return;
   const {first, last} = monthBounds(S.month);
   api(`/accounts/${encodeURIComponent(a.id)}/deposit/interest?from=${a.start_date || first}&to=${last}`)
     .then(res => { S.interest = {...(S.interest || {}), [a.id]: res}; renderKPIs(); })
@@ -3676,8 +3682,9 @@ function renderAccountsPage() {
         <div class="a-meta">${money(b)} / ${money(a.goal_cents)} · ${t('acct.of_goal', {pct})}</div>` : ''}
         ${a.primary_account_id && acct(a.primary_account_id) ? `<div class="a-meta">${t('acct.set_aside_on', {account: esc(acct(a.primary_account_id).name)})}</div>` : ''}
         <div class="a-meta">${S.virtualOn.has(a.id) ? t('acct.piggy_shown') : t('acct.piggy_hidden')}</div>`;
-    } else if (a.iban) {
-      extra = `<div class="a-meta">IBAN ····${esc(a.iban.slice(-4))}</div>`;
+    } else {
+      extra = `${a.iban ? `<div class="a-meta">IBAN ····${esc(a.iban.slice(-4))}</div>` : ''}
+        ${bearsInterest(a) ? `<div class="a-meta">${t('acct.rate', {pct: nf.format(a.rate_pct_bps / 100)})}</div>` : ''}`;
     }
     const shares = a.shares || [];
     const isOwned = a.owner_id === S.user?.id;
@@ -3697,7 +3704,7 @@ function renderAccountsPage() {
         <button class="btn-tool" data-open-acct="${esc(a.id)}">${t('acct.open_register')}</button>
         ${canWrite(a) ? `<button class="btn-tool" data-rules-acct="${esc(a.id)}" title="${esc(t('acct.fees_title'))}"><i class="bi bi-percent"></i> ${t('acct.fees')}</button>
         ${a.kind === 'card' ? `<button class="btn-tool" data-card-charge="${esc(a.id)}"><i class="bi bi-credit-card"></i> ${t('acct.charge')}</button>` : ''}
-        ${a.kind === 'deposit' ? `<button class="btn-tool" data-deposit="${esc(a.id)}"><i class="bi bi-percent"></i> ${t('acct.consolidate')}</button>` : ''}
+        ${bearsInterest(a) ? `<button class="btn-tool" data-deposit="${esc(a.id)}"><i class="bi bi-percent"></i> ${t('acct.consolidate')}</button>` : ''}
         <button class="btn-tool" data-import-acct="${esc(a.id)}" title="${esc(t('reg.import'))}"><i class="bi bi-upload"></i> ${t('reg.import')}</button>
         <button class="btn-tool" data-export-acct="${esc(a.id)}" title="${esc(t('acct.export'))}"><i class="bi bi-download"></i></button>
         <button class="btn-tool" data-edit-acct="${esc(a.id)}" aria-label="${esc(t('reg.action.edit'))}"><i class="bi bi-pencil"></i></button>`
@@ -4422,12 +4429,12 @@ function syncAcctForm() {
     icons.innerHTML = ICON_SET.map(ic =>
       `<button type="button" class="chip ${acForm.icon === ic ? 'is-on' : ''}" data-icon="${ic}" aria-label="${ic}"><i class="bi ${ic}"></i></button>`).join('');
   }
-  const carta = acForm.tipo === 'carta', virt = acForm.tipo === 'virtuale', dep = acForm.tipo === 'deposito';
+  const carta = acForm.tipo === 'carta', virt = acForm.tipo === 'virtuale', dep = acForm.tipo === 'deposito', corr = acForm.tipo === 'corrente';
   const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
   show('acMassBox', carta);
   show('acChiusuraBox', carta);
   show('acAddebitoBox', carta);
-  show('acTassoBox', dep);
+  show('acTassoBox', dep || corr);
   show('acPrimaryBox', carta || virt || dep);
   show('acGoalBox', virt);
   show('acIbanBox', !(carta || virt));
@@ -4512,7 +4519,7 @@ async function openAcctModal(id = null) {
   set('acShareEmail', '');
   acShares = a ? (a.shares || []).map(s => ({...s})) : [];
   const del = document.getElementById('acDelete');
-  del.style.display = a ? '' : 'none';
+  del.style.display = canDeleteAccount(a) ? '' : 'none';
   del.dataset.armed = '';
   del.innerHTML = `<i class="bi bi-trash3"></i> ${t('modal.acct.delete')}`;
   syncAcctForm();
@@ -4525,7 +4532,8 @@ async function openAcctModal(id = null) {
 async function saveAccount() {
   const name = document.getElementById('acName').value.trim();
   if (!name) { toast(t('modal.acct.name_required')); document.getElementById('acName').focus(); return; }
-  const virt = acForm.tipo === 'virtuale', carta = acForm.tipo === 'carta', dep = acForm.tipo === 'deposito';
+  const virt = acForm.tipo === 'virtuale', carta = acForm.tipo === 'carta', dep = acForm.tipo === 'deposito', corr = acForm.tipo === 'corrente';
+  const tasso = Math.round(parsePct(document.getElementById('acTasso').value) * 100);
   const primary = document.getElementById('acPrimary').value || null;
   const body = {
     name,
@@ -4536,7 +4544,8 @@ async function saveAccount() {
     closing_day: carta ? Math.min(28, Math.max(1, Number(document.getElementById('acChiusura').value) || 5)) : null,
     charge_day: carta ? Math.min(28, Math.max(1, Number(document.getElementById('acAddebito').value) || 5)) : null,
     primary_account_id: (carta || virt || dep) ? primary : null,
-    rate_pct_bps: dep ? (Math.round(parsePct(document.getElementById('acTasso').value) * 100) || null) : null,
+    // Su un conto corrente 0 azzera il tasso (per l'API null = lascia invariato).
+    rate_pct_bps: corr ? tasso : dep ? (tasso || null) : null,
     goal_cents: virt ? (parseAmount(document.getElementById('acGoal').value) || null) : null,
   };
   const btn = document.getElementById('acSave');
@@ -6877,7 +6886,7 @@ async function startSession() {
   refreshCategoryUI();
   renderSettings();
   await applyPeriod('thisMonth', {silent: true});
-  loadInterestIfDeposit();
+  loadInterest();
   setTimeout(() => scrollToAnchor(), 100);
 }
 

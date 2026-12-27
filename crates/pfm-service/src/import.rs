@@ -459,7 +459,13 @@ impl ImportService {
                 ImportRowData {
                     date: row.date,
                     cents: row.cents,
-                    description: row.description.clone(),
+                    // Same limit as a movement typed by hand; the hash above
+                    // still covers the full text.
+                    description: row.description.as_deref().map(|d| {
+                        d.chars()
+                            .take(pfm_domain::input_limits::MAX_DESCRIPTION_LEN)
+                            .collect()
+                    }),
                     import_hash: hash,
                 }
             })

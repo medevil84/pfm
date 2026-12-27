@@ -5,9 +5,10 @@
 
 use chrono::NaiveDate;
 use pfm_domain::{CategoryKind, EndType, RecurrenceMode, RecurrenceOccurrence, WeekendPolicy};
-use pfm_repo::{DbSettings, Engine, SqlxTransactionsRepo, Storage, TransactionsRepo};
+use pfm_repo::{SqlxTransactionsRepo, Storage, TransactionsRepo};
 use pfm_service::{
     OverrideCmd, RecurrenceCreateCmd, RecurrenceError, RecurrenceService, RecurrenceUpdateCmd,
+    StaleAction,
 };
 
 const OWNER: &str = "u1";
@@ -17,23 +18,7 @@ const CAT_OUT: &str = "cat-fallback-out";
 async fn setup() -> (RecurrenceService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -763,8 +748,12 @@ async fn calendar_admin_validation_and_lifecycle() {
         hol.delete("test-cal").await,
         Err(HolidayError::NotFound)
     ));
-    sqlx::query("INSERT INTO user_prefs (user_id, holiday_calendar) VALUES ('u1', 'de') ON CONFLICT(user_id) DO UPDATE SET holiday_calendar = 'de'")
-        .execute(storage.pool()).await.unwrap();
+    for sql in [
+        "DELETE FROM user_prefs WHERE user_id = 'u1'",
+        "INSERT INTO user_prefs (user_id, holiday_calendar) VALUES ('u1', 'de')",
+    ] {
+        sqlx::query(sql).execute(storage.pool()).await.unwrap();
+    }
     assert!(matches!(
         hol.delete("de").await,
         Err(HolidayError::InUse(1))
@@ -855,9 +844,9 @@ async fn transfer_recurrence_rows_are_listed_as_transfers() {
 
 /// Set (or clear) the date up to which the scheduler registered `rec_id`.
 async fn set_mark(store: &Storage, rec_id: &str, mark: Option<&str>) {
-    sqlx::query("UPDATE recurrences SET materialized_through = $2 WHERE id = $1")
-        .bind(rec_id)
+    sqlx::query("UPDATE recurrences SET materialized_through = ? WHERE id = ?")
         .bind(mark.map(str::to_string))
+        .bind(rec_id)
         .execute(store.pool())
         .await
         .unwrap();
@@ -1040,4 +1029,289 @@ async fn periodic_pass_registers_the_confirmed_amount() {
         tx_amounts(&store, &rec.id).await,
         vec![(d("2030-01-27"), -1234)]
     );
+}
+
+/// Add user `u2` with their own account `acc-u2`, and share `acc1` with them.
+async fn add_collaborator(store: &Storage, level: &str) {
+    for sql in [
+        "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
+         VALUES ('u2', 'collab', 'c@example.com', 'x', 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+        "INSERT INTO accounts (id, owner_id, name, kind, start_date, start_balance_cents, active, created_at)
+         VALUES ('acc-u2', 'u2', 'mio', 'current', '2024-01-01', 0, 1, '2025-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(store.pool()).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO account_shares (id, account_id, user_id, level, created_at)
+         VALUES ('s1', 'acc1', 'u2', ?, '2025-01-01T00:00:00Z')",
+    )
+    .bind(level.to_string())
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+async fn exec(store: &Storage, sql: &'static str) {
+    sqlx::query(sql).execute(store.pool()).await.unwrap();
+}
+
+/// A collaborator's rule posts on the shared account only while their write
+/// share lasts; the gap is not back-filled when it is granted again.
+#[tokio::test]
+async fn periodic_pass_stops_when_the_share_is_revoked_or_downgraded() {
+    let (svc, store) = setup().await;
+    add_collaborator(&store, "write").await;
+    let rec = svc
+        .create(
+            "u2",
+            "u2",
+            &fixed_cmd("FREQ=MONTHLY;BYMONTHDAY=27", -1000, "2030-01-27"),
+        )
+        .await
+        .unwrap();
+    set_mark(&store, &rec.id, Some("2030-01-26")).await;
+    assert_eq!(svc.materialize_all_due_at(d("2030-01-27")).await, 1);
+
+    exec(&store, "UPDATE account_shares SET level = 'read'").await;
+    assert_eq!(svc.materialize_all_due_at(d("2030-02-27")).await, 0);
+    exec(&store, "DELETE FROM account_shares").await;
+    assert_eq!(svc.materialize_all_due_at(d("2030-03-27")).await, 0);
+
+    exec(
+        &store,
+        "INSERT INTO account_shares (id, account_id, user_id, level, created_at)
+         VALUES ('s2', 'acc1', 'u2', 'write', '2025-01-01T00:00:00Z')",
+    )
+    .await;
+    assert_eq!(svc.materialize_all_due_at(d("2030-04-27")).await, 1);
+    assert_eq!(
+        tx_amounts(&store, &rec.id).await,
+        vec![(d("2030-01-27"), -1000), (d("2030-04-27"), -1000)]
+    );
+}
+
+/// The linked account of a transfer rule counts too: once it is revoked the
+/// rule neither posts on it nor lets its owner rewrite or delete its old rows.
+#[tokio::test]
+async fn revoked_linked_account_is_out_of_reach() {
+    let (svc, store) = setup().await;
+    add_collaborator(&store, "write").await;
+    let mut cmd = fixed_cmd("FREQ=MONTHLY;BYMONTHDAY=15", -1000, "2026-01-15");
+    cmd.account_id = "acc-u2".into();
+    cmd.linked_account_id = Some(ACCOUNT.into());
+    let rec = svc.create("u2", "u2", &cmd).await.unwrap();
+    let before = tx_amounts(&store, &rec.id).await;
+    assert!(!before.is_empty());
+
+    exec(&store, "DELETE FROM account_shares").await;
+    set_mark(&store, &rec.id, Some("2030-01-01")).await;
+    assert_eq!(svc.materialize_all_due_at(d("2030-02-01")).await, 0);
+
+    let unlink = RecurrenceUpdateCmd {
+        linked_account_id: Some(None),
+        ..Default::default()
+    };
+    let rewrite = || RecurrenceUpdateCmd {
+        amount_cents: Some(-9999),
+        apply_to_existing: true,
+        ..Default::default()
+    };
+    let wipe = || RecurrenceUpdateCmd {
+        first_date: Some(d("2031-01-15")),
+        stale_action: StaleAction::DeleteAll,
+        ..Default::default()
+    };
+    for round in 0..2 {
+        for cmd in [rewrite(), wipe()] {
+            assert!(
+                matches!(
+                    svc.update("u2", &rec.id, &cmd).await,
+                    Err(RecurrenceError::Forbidden)
+                ),
+                "round {round}"
+            );
+        }
+        // Unlinking is allowed, but must not open a way to the old rows.
+        svc.update("u2", &rec.id, &unlink).await.unwrap();
+    }
+    assert_eq!(tx_amounts(&store, &rec.id).await, before);
+}
+
+/// A collaborator on the main account alone cannot decide what somebody else's
+/// transfer rule will post on the linked account, but can still stop it.
+#[tokio::test]
+async fn main_account_share_does_not_reach_the_linked_account() {
+    let (svc, store) = setup().await;
+    add_collaborator(&store, "write").await;
+    exec(
+        &store,
+        "INSERT INTO accounts (id, owner_id, name, kind, start_date, start_balance_cents, active, created_at)
+         VALUES ('private', 'u1', 'privato', 'current', '2024-01-01', 0, 1, '2025-01-01T00:00:00Z')",
+    )
+    .await;
+    let mut cmd = fixed_cmd("FREQ=MONTHLY;BYMONTHDAY=27", -1000, "2030-01-27");
+    cmd.linked_account_id = Some("private".into());
+    let rec = svc.create(OWNER, OWNER, &cmd).await.unwrap();
+    set_mark(&store, &rec.id, Some("2030-01-26")).await;
+
+    let upd = RecurrenceUpdateCmd::default;
+    for (what, cmd) in [
+        (
+            "amount",
+            RecurrenceUpdateCmd {
+                amount_cents: Some(-999_999),
+                ..upd()
+            },
+        ),
+        (
+            "pattern",
+            RecurrenceUpdateCmd {
+                pattern: Some("FREQ=DAILY".into()),
+                ..upd()
+            },
+        ),
+        (
+            "start",
+            RecurrenceUpdateCmd {
+                first_date: Some(d("2029-01-27")),
+                ..upd()
+            },
+        ),
+        (
+            "description",
+            RecurrenceUpdateCmd {
+                description: Some("x".into()),
+                ..upd()
+            },
+        ),
+        (
+            "account",
+            RecurrenceUpdateCmd {
+                account_id: Some("acc-u2".into()),
+                ..upd()
+            },
+        ),
+        // Naming the current link again is not a way round the check.
+        (
+            "same link",
+            RecurrenceUpdateCmd {
+                amount_cents: Some(-999_999),
+                linked_account_id: Some(Some("private".into())),
+                ..upd()
+            },
+        ),
+        // Nor is hiding the change behind a pause.
+        (
+            "pause and amount",
+            RecurrenceUpdateCmd {
+                amount_cents: Some(-999_999),
+                active: Some(false),
+                ..upd()
+            },
+        ),
+    ] {
+        let r = svc.update("u2", &rec.id, &cmd).await;
+        assert!(
+            matches!(r, Err(RecurrenceError::Forbidden)),
+            "{what}: {r:?}"
+        );
+    }
+    for update_rule in [false, true] {
+        let r = svc
+            .set_override(
+                "u2",
+                &rec.id,
+                d("2030-01-27"),
+                &OverrideCmd {
+                    amount_cents: -999_999,
+                    description: None,
+                    update_rule,
+                },
+            )
+            .await;
+        assert!(matches!(r, Err(RecurrenceError::Forbidden)), "{r:?}");
+    }
+    // Nothing of the above stuck: both legs carry the owner's amount.
+    svc.materialize_all_due_at(d("2030-01-27")).await;
+    let amounts: Vec<(i64,)> =
+        sqlx::query_as("SELECT cents FROM transactions WHERE rec_id = ? ORDER BY cents")
+            .bind(&rec.id)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(amounts, vec![(-1000,), (1000,)]);
+
+    // Pausing is allowed; resuming means posting on the linked account again.
+    let active = |on| RecurrenceUpdateCmd {
+        active: Some(on),
+        ..upd()
+    };
+    svc.update("u2", &rec.id, &active(false)).await.unwrap();
+    let r = svc.update("u2", &rec.id, &active(true)).await;
+    assert!(matches!(r, Err(RecurrenceError::Forbidden)), "{r:?}");
+
+    // With write access on both accounts everything works as before.
+    exec(
+        &store,
+        "INSERT INTO account_shares (id, account_id, user_id, level, created_at)
+         VALUES ('s-priv', 'private', 'u2', 'write', '2025-01-01T00:00:00Z')",
+    )
+    .await;
+    let raise = RecurrenceUpdateCmd {
+        amount_cents: Some(-2000),
+        active: Some(true),
+        ..upd()
+    };
+    svc.update("u2", &rec.id, &raise).await.unwrap();
+
+    // Without it, unlinking frees the rule: it then only touches the main one.
+    exec(&store, "DELETE FROM account_shares WHERE id = 's-priv'").await;
+    let unlink = RecurrenceUpdateCmd {
+        linked_account_id: Some(None),
+        amount_cents: Some(-3000),
+        ..upd()
+    };
+    svc.update("u2", &rec.id, &unlink).await.unwrap();
+    let relink = RecurrenceUpdateCmd {
+        linked_account_id: Some(Some("private".into())),
+        ..upd()
+    };
+    let r = svc.update("u2", &rec.id, &relink).await;
+    assert!(matches!(r, Err(RecurrenceError::Forbidden)), "{r:?}");
+    svc.delete("u2", &rec.id).await.unwrap();
+}
+
+/// A daily rule started decades ago is refused before anything is written.
+#[tokio::test]
+async fn oversized_backfill_is_refused_without_writing() {
+    let (svc, store) = setup().await;
+    let err = svc
+        .create(OWNER, OWNER, &fixed_cmd("FREQ=DAILY", -1000, "1950-01-01"))
+        .await;
+    assert!(matches!(err, Err(RecurrenceError::Validation(_))));
+    assert!(svc.list_for_owner(OWNER, OWNER).await.unwrap().is_empty());
+
+    let rec = svc
+        .create(OWNER, OWNER, &fixed_cmd("FREQ=DAILY", -1000, "2100-01-01"))
+        .await
+        .unwrap();
+    let cmd = RecurrenceUpdateCmd {
+        first_date: Some(d("1950-01-01")),
+        create_missing: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        svc.update(OWNER, &rec.id, &cmd).await,
+        Err(RecurrenceError::Validation(_))
+    ));
+    assert_eq!(
+        svc.get(OWNER, &rec.id).await.unwrap().first_date,
+        d("2100-01-01")
+    );
+    assert!(tx_amounts(&store, &rec.id).await.is_empty());
+    assert!(matches!(
+        svc.occurrences(OWNER, &rec.id, d("1900-01-01"), d("2200-01-01"))
+            .await,
+        Err(RecurrenceError::Validation(_))
+    ));
 }

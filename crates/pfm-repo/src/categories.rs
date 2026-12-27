@@ -107,7 +107,7 @@ pub fn slugify(name: &str) -> String {
 
 /// The set of `categories` columns selected by every category-reading query.
 const CATEGORY_COLUMNS: &str =
-    "id, key, name, emoji, kind, budget_cents, is_fallback, created_at, owner_id";
+    "id, `key`, name, emoji, kind, budget_cents, is_fallback, created_at, owner_id";
 
 #[async_trait]
 impl CategoriesRepo for SqlxCategoriesRepo {
@@ -129,8 +129,8 @@ impl CategoriesRepo for SqlxCategoriesRepo {
 
         sqlx::query(
             "INSERT INTO categories \
-             (id, key, name, emoji, kind, budget_cents, is_fallback, created_at, owner_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             (id, `key`, name, emoji, kind, budget_cents, is_fallback, created_at, owner_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&key)
@@ -158,7 +158,7 @@ impl CategoriesRepo for SqlxCategoriesRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<Category>, sqlx::Error> {
-        let sql = format!("SELECT {CATEGORY_COLUMNS} FROM categories WHERE id = $1");
+        let sql = format!("SELECT {CATEGORY_COLUMNS} FROM categories WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -194,9 +194,11 @@ impl CategoriesRepo for SqlxCategoriesRepo {
     async fn count_references(&self, id: &str) -> Result<i64, sqlx::Error> {
         let row = sqlx::query(
             "SELECT \
-               (SELECT COUNT(*) FROM recurrences WHERE category_id = $1 OR linked_category_id = $1) \
-             + (SELECT COUNT(*) FROM account_rules WHERE category_id = $1)",
+               (SELECT COUNT(*) FROM recurrences WHERE category_id = ? OR linked_category_id = ?) \
+             + (SELECT COUNT(*) FROM account_rules WHERE category_id = ?)",
         )
+        .bind(id)
+        .bind(id)
         .bind(id)
         .fetch_one(&self.pool)
         .await?;
@@ -204,7 +206,7 @@ impl CategoriesRepo for SqlxCategoriesRepo {
     }
 
     async fn disown(&self, owner_id: &str) -> Result<u64, sqlx::Error> {
-        let res = sqlx::query("UPDATE categories SET owner_id = NULL WHERE owner_id = $1")
+        let res = sqlx::query("UPDATE categories SET owner_id = NULL WHERE owner_id = ?")
             .bind(owner_id)
             .execute(&self.pool)
             .await?;
@@ -212,18 +214,18 @@ impl CategoriesRepo for SqlxCategoriesRepo {
     }
 
     async fn update(&self, category: &Category) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE categories SET name = $2, emoji = $3, budget_cents = $4 WHERE id = $1")
-            .bind(&category.id)
+        sqlx::query("UPDATE categories SET name = ?, emoji = ?, budget_cents = ? WHERE id = ?")
             .bind(&category.name)
             .bind(&category.emoji)
             .bind(category.budget_cents)
+            .bind(&category.id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM categories WHERE id = $1")
+        let result = sqlx::query("DELETE FROM categories WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;

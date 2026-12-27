@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use pfm_domain::{
     budget_progress, build_register, can_see, can_write, fee_horizon_in, generate_fees_in,
-    generate_occurrences_in, Account, CategoryKind, FeePeriod, PeriodMetrics, RealOccurrence,
-    RecurrenceMode, RecurrenceSpec, Role,
+    generate_occurrences_in, is_period_too_long, Account, CategoryKind, FeePeriod, PeriodMetrics,
+    RealOccurrence, RecurrenceMode, RecurrenceSpec, Role,
 };
 use pfm_repo::{
     AccountRulesRepo, AccountsRepo, CategoriesRepo, OverridesRepo, PrefsRepo, RecurrencesRepo,
@@ -102,6 +102,8 @@ pub struct StatsService {
     overrides: SqlxOverridesRepo,
     holidays: crate::holidays::HolidayService,
     cards: crate::card::CardService,
+    visibility: crate::ownership::Visibility,
+    recurrence_service: RecurrenceService,
 }
 
 impl StatsService {
@@ -117,6 +119,8 @@ impl StatsService {
             overrides: SqlxOverridesRepo::new(storage),
             holidays: crate::holidays::HolidayService::new(storage),
             cards: crate::card::CardService::new(storage),
+            visibility: crate::ownership::Visibility::new(storage),
+            recurrence_service: RecurrenceService::new(storage),
         }
     }
 
@@ -223,6 +227,9 @@ impl StatsService {
         let (raw_from, raw_to) = Self::resolve_range(from, to, period, today);
         if raw_from > raw_to {
             return Err(StatsError::Validation("from must be <= to".into()));
+        }
+        if is_period_too_long(raw_from, raw_to) {
+            return Err(StatsError::Validation("period too long".into()));
         }
 
         let effective_from = raw_from.max(account.start_date);
@@ -369,8 +376,16 @@ impl StatsService {
             .await
             .map_err(|e| StatsError::Internal(e.to_string()))?;
 
+        // Budgets are personal: show those of the categories the actor sees in
+        // their own category list, not every user's.
+        let scope = self
+            .visibility
+            .listing_scope(actor_id)
+            .await
+            .map_err(StatsError::Internal)?;
         let budget: Vec<pfm_domain::BudgetProgress> = all_cats
             .iter()
+            .filter(|c| scope.sees(c.owner_id.as_deref()))
             .filter(|c| c.budget_cents.is_some())
             .filter(|c| c.kind == CategoryKind::Out)
             .map(|c| {
@@ -497,6 +512,15 @@ impl StatsService {
                 continue;
             }
             if rec.first_date > to {
+                continue;
+            }
+            // Not posted any more once its owner lost access: do not forecast it.
+            if !self
+                .recurrence_service
+                .owner_may_post(rec)
+                .await
+                .map_err(|e| StatsError::Internal(e.to_string()))?
+            {
                 continue;
             }
 

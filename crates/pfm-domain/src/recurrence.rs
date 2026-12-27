@@ -92,7 +92,7 @@ impl std::fmt::Display for EndType {
 /// with transaction cents. `pattern` is an RFC-5545 RRULE string (e.g.
 /// `FREQ=MONTHLY;BYMONTHDAY=15`); the structural parts are parsed on demand by
 /// [`PatternParts::from_rrule`] when occurrences are generated.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recurrence {
     /// Opaque identifier (UUID string, application-generated).
     pub id: String,

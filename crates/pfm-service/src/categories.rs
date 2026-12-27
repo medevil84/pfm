@@ -54,11 +54,6 @@ pub struct CategoryItem {
     pub editable: bool,
 }
 
-fn is_unique_violation(e: &impl std::fmt::Display) -> bool {
-    let msg = e.to_string();
-    msg.contains("UNIQUE") || msg.contains("Duplicate entry")
-}
-
 fn internal(e: impl std::fmt::Display) -> CategoryError {
     CategoryError::Internal(e.to_string())
 }
@@ -110,7 +105,7 @@ impl CategoryService {
         };
 
         let created = self.categories.create(&category).await.map_err(|e| {
-            if is_unique_violation(&e) {
+            if crate::is_unique_violation(&e.to_string()) {
                 CategoryError::Duplicate
             } else {
                 internal(e)

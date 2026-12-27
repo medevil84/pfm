@@ -12,7 +12,7 @@
 
 use chrono::NaiveDate;
 use pfm_domain::{parse_amount_str, DecimalSep};
-use pfm_repo::{DbSettings, Engine, RegisterFilters, Storage};
+use pfm_repo::{RegisterFilters, Storage};
 use pfm_service::{ExportService, TransactionService};
 
 const OWNER: &str = "u1";
@@ -63,23 +63,7 @@ fn split_csv_line(line: &str) -> Vec<String> {
 async fn setup() -> (ExportService, TransactionService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -105,15 +89,15 @@ async fn setup() -> (ExportService, TransactionService, Storage) {
 
     // categories
 
-    sqlx::query("INSERT INTO categories (id, key, name, kind, created_at) VALUES ('cat-out', 'out', 'Spending', 'out', '2024-01-01')")
+    sqlx::query("INSERT INTO categories (id, `key`, name, kind, created_at) VALUES ('cat-out', 'out', 'Spending', 'out', '2024-01-01')")
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO categories (id, key, name, kind, created_at) VALUES ('cat-in', 'in', 'Income', 'in', '2024-01-01')")
+    sqlx::query("INSERT INTO categories (id, `key`, name, kind, created_at) VALUES ('cat-in', 'in', 'Income', 'in', '2024-01-01')")
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO categories (id, key, name, kind, created_at) VALUES ('cat-food', 'food', 'Food', 'out', '2024-01-01')")
+    sqlx::query("INSERT INTO categories (id, `key`, name, kind, created_at) VALUES ('cat-food', 'food', 'Food', 'out', '2024-01-01')")
         .execute(pool)
         .await
         .unwrap();

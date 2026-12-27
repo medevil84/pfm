@@ -117,7 +117,7 @@ impl SetupService {
 
         self.repo.complete_setup(&data).await.map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("UNIQUE") {
+            if crate::is_unique_violation(&msg) {
                 // Distinguish username vs email conflict.
                 if msg.contains("username") {
                     SetupError::UsernameTaken

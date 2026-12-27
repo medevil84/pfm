@@ -254,6 +254,20 @@ pub async fn change_password(
         .map_err(|_| ApiError::bad_request("errors.invalid_json"))?;
 
     check_password(&body.new_password)?;
+    if body.current_password.len() > MAX_PASSWORD_LEN {
+        return Err(ApiError::with_args(
+            StatusCode::BAD_REQUEST,
+            "errors.validation",
+            "password too long",
+        ));
+    }
+
+    // A borrowed session must not become a way to guess the password. Counted
+    // before the check, so parallel requests cannot slip past the limit.
+    if state.rate_limiter.check_password_change(&user_id) {
+        return Err(ApiError::rate_limited());
+    }
+
     let cmd = pfm_domain::ChangePassword::new(&body.current_password, &body.new_password);
     state
         .auth

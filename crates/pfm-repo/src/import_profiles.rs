@@ -118,7 +118,7 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
 
         // Try to find an existing profile for (account_id, bank_name).
         let existing =
-            sqlx::query("SELECT id FROM import_profiles WHERE account_id = $1 AND bank_name = $2")
+            sqlx::query("SELECT id FROM import_profiles WHERE account_id = ? AND bank_name = ?")
                 .bind(&profile.account_id)
                 .bind(&profile.bank_name)
                 .fetch_optional(&self.pool)
@@ -128,17 +128,17 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
             let existing_id: String = row.try_get("id")?;
             sqlx::query(
                 "UPDATE import_profiles SET \
-                 delimiter = $2, date_format = $3, decimal_sep = $4, \
-                 col_map = $5, auto_cat = $6, skip_dup = $7 \
-                 WHERE id = $1",
+                 delimiter = ?, date_format = ?, decimal_sep = ?, \
+                 col_map = ?, auto_cat = ?, skip_dup = ? \
+                 WHERE id = ?",
             )
-            .bind(&existing_id)
             .bind(profile.delimiter.to_string())
             .bind(profile.date_format.as_str())
             .bind(profile.decimal_sep.as_str())
             .bind(&col_map_json)
             .bind(if profile.auto_cat { 1i64 } else { 0 })
             .bind(if profile.skip_dup { 1i64 } else { 0 })
+            .bind(&existing_id)
             .execute(&self.pool)
             .await?;
 
@@ -154,7 +154,7 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
                 "INSERT INTO import_profiles \
                  (id, account_id, bank_name, delimiter, date_format, decimal_sep, \
                   col_map, auto_cat, skip_dup, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&profile.account_id)
@@ -181,7 +181,7 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
         let row = sqlx::query(
             "SELECT id, account_id, bank_name, delimiter, date_format, decimal_sep, \
              col_map, auto_cat, skip_dup, created_at \
-             FROM import_profiles WHERE id = $1",
+             FROM import_profiles WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -197,7 +197,7 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
         let row = sqlx::query(
             "SELECT id, account_id, bank_name, delimiter, date_format, decimal_sep, \
              col_map, auto_cat, skip_dup, created_at \
-             FROM import_profiles WHERE account_id = $1 AND bank_name = $2",
+             FROM import_profiles WHERE account_id = ? AND bank_name = ?",
         )
         .bind(account_id)
         .bind(bank_name)
@@ -210,7 +210,7 @@ impl ImportProfilesRepo for SqlxImportProfilesRepo {
         let rows = sqlx::query(
             "SELECT id, account_id, bank_name, delimiter, date_format, decimal_sep, \
              col_map, auto_cat, skip_dup, created_at \
-             FROM import_profiles WHERE account_id = $1 ORDER BY bank_name",
+             FROM import_profiles WHERE account_id = ? ORDER BY bank_name",
         )
         .bind(account_id)
         .fetch_all(&self.pool)

@@ -311,26 +311,6 @@ pub trait TransactionsRepo: Send + Sync {
         created_by: &str,
     ) -> Result<(Transaction, Transaction), sqlx::Error>;
 
-    /// Atomically credit deposit interest: a linked pair that credits
-    /// `deposit_account_id` with `gross_cents` (interest earned) and credits
-    /// `primary_account_id` with `net_cents` (net interest after withholding,
-    /// transferred to the linked current account) on `date`. Both legs are
-    /// positive (inflows from the bank). Any existing rows sharing `pair_id`
-    /// are removed first, so re-consolidating the same period replaces the
-    /// prior rows. Returns both persisted legs, deposit leg first.
-    #[allow(clippy::too_many_arguments)]
-    async fn create_deposit_interest_pair(
-        &self,
-        pair_id: &str,
-        deposit_account_id: &str,
-        primary_account_id: &str,
-        date: NaiveDate,
-        gross_cents: i64,
-        net_cents: i64,
-        description: &Option<String>,
-        created_by: &str,
-    ) -> Result<(Transaction, Transaction), sqlx::Error>;
-
     /// Atomically insert multiple import rows in a single transaction.
     /// Each row carries its pre-computed `import_hash` for idempotency.
     /// Returns the number of rows inserted.
@@ -406,9 +386,12 @@ fn push_vacct_clause(
             qb.push(" AND (vacct_id IS NULL OR vacct_id = ")
                 .push_bind(account_id.to_string())
                 .push(" OR vacct_id IN (");
-            qb.push_values(ids, |mut values, id| {
-                values.push_bind(id.to_string());
-            });
+            // Not `push_values`: it writes `IN (VALUES (?), (?))`, which MariaDB
+            // accepts but matches against the first value only.
+            let mut sep = qb.separated(", ");
+            for id in ids {
+                sep.push_bind(id.to_string());
+            }
             qb.push("))");
         }
     }
@@ -425,7 +408,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
              (id, client_id, account_id, date, cents, description, category_id, note, \
               pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
               created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&tx.client_id)
@@ -457,7 +440,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<Transaction>, sqlx::Error> {
-        let sql = format!("SELECT {TX_COLUMNS} FROM transactions WHERE id = $1");
+        let sql = format!("SELECT {TX_COLUMNS} FROM transactions WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -466,7 +449,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     }
 
     async fn find_by_client_id(&self, client_id: &str) -> Result<Option<Transaction>, sqlx::Error> {
-        let sql = format!("SELECT {TX_COLUMNS} FROM transactions WHERE client_id = $1");
+        let sql = format!("SELECT {TX_COLUMNS} FROM transactions WHERE client_id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(client_id)
             .fetch_optional(&self.pool)
@@ -478,10 +461,9 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         let updated_at = now_rfc3339();
         sqlx::query(
             "UPDATE transactions SET \
-             date = $2, cents = $3, description = $4, category_id = $5, note = $6, \
-             updated_at = $7, account_id = $8 WHERE id = $1",
+             date = ?, cents = ?, description = ?, category_id = ?, note = ?, \
+             updated_at = ?, account_id = ? WHERE id = ?",
         )
-        .bind(&tx.id)
         .bind(date_iso(tx.date))
         .bind(tx.cents)
         .bind(&tx.description)
@@ -489,13 +471,14 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         .bind(&tx.note)
         .bind(&updated_at)
         .bind(&tx.account_id)
+        .bind(&tx.id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM transactions WHERE id = $1")
+        let result = sqlx::query("DELETE FROM transactions WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -538,12 +521,14 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         }
 
         if let Some(ref text) = filters.text {
-            let pattern = format!("%{text}%");
-            qb.push(" AND (description LIKE ")
+            // LOWER on both sides: LIKE alone ignores case on SQLite but not
+            // on MariaDB, whose columns have a binary collation.
+            let pattern = format!("%{}%", escape_like(text));
+            qb.push(" AND (LOWER(description) LIKE LOWER(")
                 .push_bind(pattern.clone())
-                .push(" OR note LIKE ")
+                .push(") ESCAPE '!' OR LOWER(note) LIKE LOWER(")
                 .push_bind(pattern)
-                .push(")");
+                .push(") ESCAPE '!')");
         }
 
         push_vacct_clause(&mut qb, account_id, filters.vacct_included.as_deref());
@@ -563,12 +548,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
-        // `!` as escape char: `ESCAPE '\'` would need different quoting on
-        // SQLite and MariaDB.
-        let escaped = text
-            .replace('!', "!!")
-            .replace('%', "!%")
-            .replace('_', "!_");
+        let escaped = escape_like(text);
         let mut qb = sqlx::QueryBuilder::<sqlx::Any>::new(format!(
             "SELECT {TX_COLUMNS} FROM transactions WHERE account_id IN ("
         ));
@@ -594,7 +574,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         date: NaiveDate,
     ) -> Result<i64, sqlx::Error> {
         let result = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(cents), 0) FROM transactions WHERE account_id = $1 AND date < $2",
+            "SELECT CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions WHERE account_id = ? AND date < ?",
         )
         .bind(account_id)
         .bind(date_iso(date))
@@ -610,7 +590,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         vacct_included: Option<&[String]>,
     ) -> Result<i64, sqlx::Error> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Any>::new(
-            "SELECT COALESCE(SUM(cents), 0) FROM transactions WHERE account_id = ",
+            "SELECT CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions WHERE account_id = ",
         );
         qb.push_bind(account_id.to_string());
         qb.push(" AND date < ").push_bind(date_iso(date));
@@ -622,7 +602,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
 
     async fn list_all_rows(&self, account_id: &str) -> Result<Vec<Transaction>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {TX_COLUMNS} FROM transactions WHERE account_id = $1 ORDER BY date, id"
+            "SELECT {TX_COLUMNS} FROM transactions WHERE account_id = ? ORDER BY date, id"
         )))
         .bind(account_id)
         .fetch_all(&self.pool)
@@ -657,7 +637,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
              (id, client_id, account_id, date, cents, description, category_id, note, \
               pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
               created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, NULL, NULL, NULL, NULL, $9, NULL, $10, $11, $12)",
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?)",
         )
         .bind(&from_tx_id)
         .bind(&from_tx_id)
@@ -679,7 +659,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
              (id, client_id, account_id, date, cents, description, category_id, note, \
               pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
               created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, NULL, NULL, NULL, NULL, $9, NULL, $10, $11, $12)",
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?)",
         )
         .bind(&to_tx_id)
         .bind(&to_tx_id)
@@ -747,7 +727,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
 
-        sqlx::query("DELETE FROM transactions WHERE pair_id = $1")
+        sqlx::query("DELETE FROM transactions WHERE pair_id = ?")
             .bind(pair_id)
             .execute(&mut *tx)
             .await?;
@@ -758,7 +738,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
 
     async fn get_transfer_legs(&self, pair_id: &str) -> Result<Vec<Transaction>, sqlx::Error> {
         let sql =
-            format!("SELECT {TX_COLUMNS} FROM transactions WHERE pair_id = $1 ORDER BY account_id");
+            format!("SELECT {TX_COLUMNS} FROM transactions WHERE pair_id = ? ORDER BY account_id");
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(pair_id)
             .fetch_all(&self.pool)
@@ -803,9 +783,10 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         }
 
         let mut qb = sqlx::QueryBuilder::<sqlx::Any>::new("DELETE FROM transactions WHERE id IN (");
-        qb.push_values(ids, |mut values, id| {
-            values.push_bind(id.clone());
-        });
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
         qb.push(")");
 
         let mut conn = self.pool.acquire().await?;
@@ -832,9 +813,10 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         qb.push_bind(category_id.map(String::from));
         qb.push(", updated_at = ").push_bind(updated_at);
         qb.push(" WHERE id IN (");
-        qb.push_values(ids, |mut values, id| {
-            values.push_bind(id.clone());
-        });
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
         qb.push(")");
 
         let mut conn = self.pool.acquire().await?;
@@ -872,13 +854,12 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         let mut tx = conn.begin().await?;
         let mut n = 0;
         for (id, cents) in updates {
-            let res =
-                sqlx::query("UPDATE transactions SET cents = $2, updated_at = $3 WHERE id = $1")
-                    .bind(id)
-                    .bind(*cents)
-                    .bind(&now)
-                    .execute(&mut *tx)
-                    .await?;
+            let res = sqlx::query("UPDATE transactions SET cents = ?, updated_at = ? WHERE id = ?")
+                .bind(*cents)
+                .bind(&now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             n += res.rows_affected();
         }
         tx.commit().await?;
@@ -890,7 +871,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         rec_id: &str,
     ) -> Result<Vec<RealOccurrence>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT date, cents FROM transactions WHERE rec_id = $1 AND override = 1 ORDER BY date",
+            "SELECT date, cents FROM transactions WHERE rec_id = ? AND override = 1 ORDER BY date",
         )
         .bind(rec_id)
         .fetch_all(&self.pool)
@@ -914,8 +895,8 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         date: NaiveDate,
     ) -> Result<i64, sqlx::Error> {
         let result = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(cents), 0) FROM transactions \
-             WHERE account_id = $1 AND date < $2 AND (computed IS NULL OR computed = 0)",
+            "SELECT CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions \
+             WHERE account_id = ? AND date < ? AND (computed IS NULL OR computed = 0)",
         )
         .bind(account_id)
         .bind(date_iso(date))
@@ -932,7 +913,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     ) -> Result<Vec<Transaction>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT {TX_COLUMNS} FROM transactions \
-             WHERE account_id = $1 AND date >= $2 AND date <= $3 \
+             WHERE account_id = ? AND date >= ? AND date <= ? \
                AND (computed IS NULL OR computed = 0) ORDER BY date, id"
         )))
         .bind(account_id)
@@ -960,8 +941,8 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         // (computed null/0) and other rules' rows are left untouched.
         sqlx::query(
             "DELETE FROM transactions \
-             WHERE rule_id = $1 AND account_id = $2 AND computed = 1 \
-               AND date >= $3 AND date <= $4",
+             WHERE rule_id = ? AND account_id = ? AND computed = 1 \
+               AND date >= ? AND date <= ?",
         )
         .bind(&rule.id)
         .bind(&rule.account_id)
@@ -977,7 +958,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
                  (id, client_id, account_id, date, cents, description, category_id, note, \
                   pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
                   created_by, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, NULL, $8, NULL, 1, NULL, NULL, $9, $10, $11)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, 1, NULL, NULL, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&id)
@@ -1000,7 +981,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
 
     async fn delete_rule_rows(&self, rule_id: &str, account_id: &str) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
-            "DELETE FROM transactions WHERE rule_id = $1 AND account_id = $2 AND computed = 1",
+            "DELETE FROM transactions WHERE rule_id = ? AND account_id = ? AND computed = 1",
         )
         .bind(rule_id)
         .bind(account_id)
@@ -1017,7 +998,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     ) -> Result<Vec<Transaction>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT {TX_COLUMNS} FROM transactions \
-             WHERE account_id = $1 AND date > $2 AND date <= $3 \
+             WHERE account_id = ? AND date > ? AND date <= ? \
                AND pair_id IS NULL AND (computed IS NULL OR computed = 0) \
              ORDER BY date, id"
         )))
@@ -1031,7 +1012,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
 
     async fn sum_all_cents(&self, account_id: &str) -> Result<i64, sqlx::Error> {
         let result = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(cents), 0) FROM transactions WHERE account_id = $1",
+            "SELECT CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions WHERE account_id = ?",
         )
         .bind(account_id)
         .fetch_one(&self.pool)
@@ -1046,8 +1027,8 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         until_date: NaiveDate,
     ) -> Result<i64, sqlx::Error> {
         let result = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(cents), 0) FROM transactions \
-             WHERE account_id = $1 AND pair_id IS NULL AND date > $2 AND date <= $3",
+            "SELECT CAST(COALESCE(SUM(cents), 0) AS SIGNED) FROM transactions \
+             WHERE account_id = ? AND pair_id IS NULL AND date > ? AND date <= ?",
         )
         .bind(account_id)
         .bind(date_iso(after_date))
@@ -1059,7 +1040,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
 
     async fn min_raw_date(&self, account_id: &str) -> Result<Option<NaiveDate>, sqlx::Error> {
         let result: Option<String> = sqlx::query_scalar(
-            "SELECT MIN(date) FROM transactions WHERE account_id = $1 AND pair_id IS NULL",
+            "SELECT MIN(date) FROM transactions WHERE account_id = ? AND pair_id IS NULL",
         )
         .bind(account_id)
         .fetch_one(&self.pool)
@@ -1073,7 +1054,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     ) -> Result<Option<NaiveDate>, sqlx::Error> {
         let result: Option<String> = sqlx::query_scalar(
             "SELECT MIN(date) FROM transactions \
-             WHERE account_id = $1 AND (computed IS NULL OR computed = 0)",
+             WHERE account_id = ? AND (computed IS NULL OR computed = 0)",
         )
         .bind(account_id)
         .fetch_one(&self.pool)
@@ -1082,7 +1063,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
     }
 
     async fn delete_card_charge_pair(&self, pair_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM transactions WHERE pair_id = $1")
+        sqlx::query("DELETE FROM transactions WHERE pair_id = ?")
             .bind(pair_id)
             .execute(&self.pool)
             .await?;
@@ -1103,14 +1084,14 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
 
-        sqlx::query("DELETE FROM transactions WHERE pair_id = $1 AND account_id <> $2")
+        sqlx::query("DELETE FROM transactions WHERE pair_id = ? AND account_id <> ?")
             .bind(pair_id)
             .bind(card_account_id)
             .execute(&mut *tx)
             .await?;
         let updated = sqlx::query(
-            "UPDATE transactions SET cents = $1, updated_at = $2 \
-             WHERE pair_id = $3 AND account_id = $4",
+            "UPDATE transactions SET cents = ?, updated_at = ? \
+             WHERE pair_id = ? AND account_id = ?",
         )
         .bind(card_cents)
         .bind(&now)
@@ -1126,7 +1107,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
                  (id, client_id, account_id, date, cents, description, category_id, note, \
                   pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
                   created_by, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $10, NULL, $7, NULL, NULL, NULL, NULL, NULL, NULL, $8, $9, $9)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&id)
@@ -1134,10 +1115,11 @@ impl TransactionsRepo for SqlxTransactionsRepo {
             .bind(date_iso(card_date))
             .bind(card_cents)
             .bind(description)
+            .bind(&cat_in)
             .bind(pair_id)
             .bind(created_by)
             .bind(&now)
-            .bind(&cat_in)
+            .bind(&now)
             .execute(&mut *tx)
             .await?;
         }
@@ -1172,7 +1154,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         // leg is missing (the user deleted the settlement) it is rebuilt from
         // scratch on the current dates.
         let existing: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+            sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
                 .bind(pair_id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1182,7 +1164,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
                 (card_account_id, card_cents),
             ] {
                 sqlx::query(
-                    "UPDATE transactions SET cents = $1, updated_at = $2                      WHERE pair_id = $3 AND account_id = $4",
+                    "UPDATE transactions SET cents = ?, updated_at = ?                      WHERE pair_id = ? AND account_id = ?",
                 )
                 .bind(cents)
                 .bind(&now)
@@ -1208,7 +1190,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
                 _ => Err(sqlx::Error::RowNotFound),
             };
         }
-        sqlx::query("DELETE FROM transactions WHERE pair_id = $1")
+        sqlx::query("DELETE FROM transactions WHERE pair_id = ?")
             .bind(pair_id)
             .execute(&mut *tx)
             .await?;
@@ -1223,7 +1205,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
              (id, client_id, account_id, date, cents, description, category_id, note, \
               pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
               created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $11, NULL, $7, NULL, NULL, NULL, NULL, NULL, NULL, $8, $9, $10)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)",
         )
         .bind(&primary_tx_id)
         .bind(&primary_tx_id)
@@ -1231,11 +1213,11 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         .bind(&backing_date_s)
         .bind(-backing_cents)
         .bind(description)
+        .bind(&cat_out)
         .bind(pair_id)
         .bind(created_by)
         .bind(&now)
         .bind(&now)
-        .bind(&cat_out)
         .execute(&mut *tx)
         .await?;
 
@@ -1246,7 +1228,7 @@ impl TransactionsRepo for SqlxTransactionsRepo {
              (id, client_id, account_id, date, cents, description, category_id, note, \
               pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
               created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $11, NULL, $7, NULL, NULL, NULL, NULL, NULL, NULL, $8, $9, $10)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)",
         )
         .bind(&card_tx_id)
         .bind(&card_tx_id)
@@ -1254,11 +1236,11 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         .bind(&card_date_s)
         .bind(card_cents)
         .bind(description)
+        .bind(&cat_in)
         .bind(pair_id)
         .bind(created_by)
         .bind(&now)
         .bind(&now)
-        .bind(&cat_in)
         .execute(&mut *tx)
         .await?;
 
@@ -1309,126 +1291,6 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         Ok((primary_leg, card_leg))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn create_deposit_interest_pair(
-        &self,
-        pair_id: &str,
-        deposit_account_id: &str,
-        primary_account_id: &str,
-        date: NaiveDate,
-        gross_cents: i64,
-        net_cents: i64,
-        description: &Option<String>,
-        created_by: &str,
-    ) -> Result<(Transaction, Transaction), sqlx::Error> {
-        let now = now_rfc3339();
-        let cat_in = fallback_category_id(&self.pool, "in").await?;
-        let date_s = date_iso(date);
-
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
-
-        // Replace any prior consolidation sharing this deterministic pair id so
-        // a re-run updates the interest instead of stacking a second one.
-        sqlx::query("DELETE FROM transactions WHERE pair_id = $1")
-            .bind(pair_id)
-            .execute(&mut *tx)
-            .await?;
-
-        let deposit_tx_id = uuid::Uuid::new_v4().to_string();
-        let primary_tx_id = uuid::Uuid::new_v4().to_string();
-
-        // The deposit account is credited with the gross interest.
-        sqlx::query(
-            "INSERT INTO transactions \
-             (id, client_id, account_id, date, cents, description, category_id, note, \
-              pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
-              created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $11, NULL, $7, NULL, NULL, NULL, NULL, NULL, NULL, $8, $9, $10)",
-        )
-        .bind(&deposit_tx_id)
-        .bind(&deposit_tx_id)
-        .bind(deposit_account_id)
-        .bind(&date_s)
-        .bind(gross_cents)
-        .bind(description)
-        .bind(pair_id)
-        .bind(created_by)
-        .bind(&now)
-        .bind(&now)
-        .bind(&cat_in)
-        .execute(&mut *tx)
-        .await?;
-
-        // The primary (current) account is credited with the net interest.
-        sqlx::query(
-            "INSERT INTO transactions \
-             (id, client_id, account_id, date, cents, description, category_id, note, \
-              pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
-              created_by, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $11, NULL, $7, NULL, NULL, NULL, NULL, NULL, NULL, $8, $9, $10)",
-        )
-        .bind(&primary_tx_id)
-        .bind(&primary_tx_id)
-        .bind(primary_account_id)
-        .bind(&date_s)
-        .bind(net_cents)
-        .bind(description)
-        .bind(pair_id)
-        .bind(created_by)
-        .bind(&now)
-        .bind(&now)
-        .bind(&cat_in)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        let deposit_leg = Transaction {
-            id: deposit_tx_id.clone(),
-            client_id: deposit_tx_id,
-            account_id: deposit_account_id.to_string(),
-            date,
-            cents: gross_cents,
-            description: description.clone(),
-            category_id: cat_in.clone(),
-            note: None,
-            pair_id: Some(pair_id.to_string()),
-            rec_id: None,
-            rule_id: None,
-            override_: None,
-            computed: None,
-            vacct_id: None,
-            import_hash: None,
-            created_by: created_by.to_string(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        };
-
-        let primary_leg = Transaction {
-            id: primary_tx_id.clone(),
-            client_id: primary_tx_id,
-            account_id: primary_account_id.to_string(),
-            date,
-            cents: net_cents,
-            description: description.clone(),
-            category_id: cat_in.clone(),
-            note: None,
-            pair_id: Some(pair_id.to_string()),
-            rec_id: None,
-            rule_id: None,
-            override_: None,
-            computed: None,
-            vacct_id: None,
-            import_hash: None,
-            created_by: created_by.to_string(),
-            created_at: now.clone(),
-            updated_at: now,
-        };
-
-        Ok((deposit_leg, primary_leg))
-    }
-
     async fn batch_import(
         &self,
         account_id: &str,
@@ -1450,8 +1312,8 @@ impl TransactionsRepo for SqlxTransactionsRepo {
                  (id, client_id, account_id, date, cents, description, category_id, note, \
                   pair_id, rec_id, rule_id, override, computed, vacct_id, import_hash, \
                   created_by, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, \
-                  NULL, NULL, NULL, NULL, NULL, NULL, $7, $8, $9, $10)",
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, \
+                  NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&id)
@@ -1470,6 +1332,14 @@ impl TransactionsRepo for SqlxTransactionsRepo {
         tx.commit().await?;
         Ok(rows.len() as u64)
     }
+}
+
+/// Escape the `LIKE` wildcards of a text to search for, to be used with
+/// `ESCAPE '!'`: `ESCAPE '\'` needs different quoting on SQLite and MariaDB.
+fn escape_like(text: &str) -> String {
+    text.replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
 }
 
 /// Map a `transactions` row into a [`Transaction`], decoding the date string
@@ -1508,7 +1378,7 @@ async fn fallback_category_id(
     pool: &sqlx::AnyPool,
     kind: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM categories WHERE is_fallback = 1 AND kind = $1 LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM categories WHERE is_fallback = 1 AND kind = ? LIMIT 1")
         .bind(kind)
         .fetch_optional(pool)
         .await

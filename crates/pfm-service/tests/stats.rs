@@ -20,7 +20,7 @@ use pfm_domain::{
     budget_progress, generate_fees, generate_occurrences, Cadence, CalcType, CategoryKind,
     CondBase, EndType, FeePeriod, PeriodMetrics, RecurrenceMode, RecurrenceSpec, WeekendPolicy,
 };
-use pfm_repo::{DbSettings, Engine, RecurrencesRepo, RegisterFilters, Storage};
+use pfm_repo::{RecurrencesRepo, RegisterFilters, Storage};
 use pfm_service::{BalancePoint, RecurrenceCreateCmd, RecurrenceService, StatsService};
 
 const OWNER: &str = "u1";
@@ -38,23 +38,7 @@ fn d(s: &str) -> NaiveDate {
 async fn setup() -> (StatsService, RecurrenceService, Storage) {
     sqlx::any::install_default_drivers();
 
-    let storage = Storage::connect(&DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".into()),
-        sqlite_apply_pragmas: false,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    })
-    .await
-    .unwrap();
-
-    // Real schema, from the migrations the application actually runs — indexes
-    // included. The hand-written DDL this replaces defined no indexes at all,
-    // so constraint violations that break production went unnoticed here.
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrations");
+    let storage = pfm_repo::testing::storage().await;
 
     let pool = storage.pool();
 
@@ -105,21 +89,21 @@ async fn setup() -> (StatsService, RecurrenceService, Storage) {
 
     // Seed: categories
     sqlx::query(
-        "INSERT INTO categories (id, key, name, emoji, kind, budget_cents, is_fallback, created_at)
+        "INSERT INTO categories (id, `key`, name, emoji, kind, budget_cents, is_fallback, created_at)
          VALUES ('cat-food', 'food', 'Cibo', '', 'out', 20000, 0, '1970-01-01T00:00:00Z')",
     )
     .execute(pool)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO categories (id, key, name, emoji, kind, budget_cents, is_fallback, created_at)
+        "INSERT INTO categories (id, `key`, name, emoji, kind, budget_cents, is_fallback, created_at)
          VALUES ('cat-travel', 'travel', 'Viaggi', '', 'out', 10000, 0, '1970-01-01T00:00:00Z')",
     )
     .execute(pool)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO categories (id, key, name, emoji, kind, budget_cents, is_fallback, created_at)
+        "INSERT INTO categories (id, `key`, name, emoji, kind, budget_cents, is_fallback, created_at)
          VALUES ('cat-salary', 'salary', 'Stipendio', '', 'in', NULL, 0, '1970-01-01T00:00:00Z')",
     )
     .execute(pool)
@@ -142,8 +126,9 @@ async fn insert_tx(
 ) {
     sqlx::query(
         "INSERT INTO transactions (id, client_id, account_id, date, cents, category_id, created_by, created_at, updated_at)
-         VALUES ($1, $1, $2, $3, $4, $5, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+         VALUES (?, ?, ?, ?, ?, ?, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
     )
+    .bind(id)
     .bind(id)
     .bind(account)
     .bind(date)
@@ -190,7 +175,7 @@ async fn insert_rule(
 ) {
     sqlx::query(
         "INSERT INTO account_rules (id, account_id, name, category_id, calc_type, value, is_annual, cadence, charge_day, cond_base, active, created_at, updated_at)
-         VALUES ($1, $2, 'test rule', $3, $4, $5, 0, $6, $7, $8, 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+         VALUES (?, ?, 'test rule', ?, ?, ?, 0, ?, ?, ?, 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
     )
     .bind(id)
     .bind(account)
@@ -739,8 +724,9 @@ async fn performance_12_months_500_tx() {
             let id = format!("ptx-{tx_id}");
             sqlx::query(
                 "INSERT INTO transactions (id, client_id, account_id, date, cents, category_id, created_by, created_at, updated_at)
-                 VALUES ($1, $1, $2, $3, $4, $5, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+                 VALUES (?, ?, ?, ?, ?, ?, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
             )
+            .bind(&id)
             .bind(&id)
             .bind(ACCOUNT)
             .bind(&date_str)
@@ -830,8 +816,9 @@ async fn performance_full_pipeline() {
         };
         sqlx::query(
             "INSERT INTO transactions (id, client_id, account_id, date, cents, category_id, created_by, created_at, updated_at)
-             VALUES ($1, $1, $2, $3, $4, $5, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+             VALUES (?, ?, ?, ?, ?, ?, 'u1', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
         )
+        .bind(&id)
         .bind(&id)
         .bind(ACCOUNT)
         .bind(&date_str)
@@ -1134,4 +1121,48 @@ async fn projection_respects_recurrence_end_date() {
     if let (Some(n), Some(dec)) = (at_nov15, at_dec15) {
         assert_eq!(dec, n, "Dec 15 should NOT change (recurrence ended)");
     }
+}
+
+/// Budgets of people the actor does not collaborate with never show up.
+#[tokio::test]
+async fn budgets_of_unrelated_users_are_hidden() {
+    let (stats, _rec, storage) = setup().await;
+    for sql in [
+        "INSERT INTO users (id, username, email, password_hash, role, active, locale, default_currency, created_at)
+         VALUES ('u2', 'other', 'x@example.com', 'x', 'user', 1, 'en', 'USD', '2025-01-01T00:00:00Z')",
+        "INSERT INTO categories (id, `key`, name, emoji, kind, budget_cents, is_fallback, owner_id, created_at)
+         VALUES ('cat-u2', 'secret', 'Segreta', '', 'out', 777, 0, 'u2', '1970-01-01T00:00:00Z')",
+        "INSERT INTO categories (id, `key`, name, emoji, kind, budget_cents, is_fallback, owner_id, created_at)
+         VALUES ('cat-u1', 'mine', 'Mia', '', 'out', 555, 0, 'u1', '1970-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(storage.pool()).await.unwrap();
+    }
+    let ids = |r: pfm_service::StatsResult| -> Vec<String> {
+        r.budget.into_iter().map(|b| b.category_id).collect()
+    };
+    let filters = RegisterFilters::default();
+    let run = || {
+        stats.stats(
+            OWNER,
+            ACCOUNT,
+            Some(d("2026-01-01")),
+            Some(d("2026-01-31")),
+            None,
+            &filters,
+        )
+    };
+    let seen = ids(run().await.unwrap());
+    assert!(seen.contains(&"cat-u1".to_string()));
+    assert!(seen.contains(&CAT_OUT.to_string()), "shared rows stay");
+    assert!(!seen.contains(&"cat-u2".to_string()));
+
+    // A collaborator's categories are visible, as in the category list.
+    sqlx::query(
+        "INSERT INTO account_shares (id, account_id, user_id, level, created_at)
+         VALUES ('s1', 'acc1', 'u2', 'read', '2025-01-01T00:00:00Z')",
+    )
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    assert!(ids(run().await.unwrap()).contains(&"cat-u2".to_string()));
 }

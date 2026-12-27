@@ -20,24 +20,13 @@
 
 use chrono::NaiveDate;
 use pfm_domain::{AccountRule, Cadence, CalcType, CondBase, FeeRow, Transaction};
-use pfm_repo::{DbSettings, Engine, SqlxTransactionsRepo, Storage, TransactionsRepo};
+use pfm_repo::{Engine, RegisterFilters, SqlxTransactionsRepo, Storage, TransactionsRepo};
 use sqlx::Row;
 
 async fn setup() -> (Storage, SqlxTransactionsRepo) {
     sqlx::any::install_default_drivers();
 
-    let settings = DbSettings {
-        engine: Engine::Sqlite,
-        sqlite_path: Some(":memory:".to_string()),
-        sqlite_apply_pragmas: true,
-        sqlite_max_connections: 1,
-        mariadb_url: None,
-        mariadb_max_connections: 0,
-        mariadb_min_connections: 0,
-    };
-    let storage = Storage::connect(&settings).await.expect("connect");
-    let migrator = sqlx::migrate!("../../migrations");
-    storage.migrate(&migrator).await.expect("migrate");
+    let storage = pfm_repo::testing::storage().await;
     let pool = storage.pool();
 
     sqlx::query(
@@ -109,7 +98,7 @@ async fn delete_transfer_pair_removes_both_legs() {
         .await
         .expect("delete pair");
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -143,7 +132,7 @@ async fn create_transfer_pair_second_insert_failure_leaves_no_orphan_leg() {
 
     assert!(result.is_err(), "expected FK violation error, got Ok");
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -193,7 +182,7 @@ async fn create_transfer_pair_success_yields_two_linked_legs() {
     assert_eq!(to_leg.description.as_deref(), Some("desc"));
 
     // Verify via raw SQL that exactly 2 rows exist for this pair.
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -317,7 +306,7 @@ async fn regenerate_replaces_only_in_horizon_rule_rows() {
     // UNIQUE index and migration 0003 already seeds 'varie', so this uses a
     // key of its own.
     sqlx::query(
-        "INSERT INTO categories (id, key, name, emoji, kind, is_fallback, created_at)
+        "INSERT INTO categories (id, `key`, name, emoji, kind, is_fallback, created_at)
          VALUES ('cat-1', 'test-rule-cat', 'Varie', 'x', 'out', 0, '1970-01-01T00:00:00Z')",
     )
     .execute(pool)
@@ -477,7 +466,7 @@ async fn create_card_charge_pair_success_yields_two_linked_legs() {
     assert_eq!(primary_leg.pair_id.as_deref(), Some(pair_id));
     assert_eq!(card_leg.pair_id.as_deref(), Some(pair_id));
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -512,7 +501,7 @@ async fn create_card_charge_pair_second_insert_failure_leaves_no_orphan_leg() {
 
     assert!(result.is_err(), "expected FK violation error, got Ok");
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -554,7 +543,7 @@ async fn create_card_charge_pair_is_idempotent_on_rerun() {
         .expect("create pair");
     }
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind(pair_id)
         .fetch_one(pool)
         .await
@@ -589,15 +578,21 @@ async fn create_card_charge_pair_is_idempotent_on_rerun() {
 #[tokio::test]
 async fn client_id_unique_index_exists() {
     let (storage, _repo) = setup().await;
-    let pool = storage.pool();
-
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'index' AND name = 'idx_transactions_client_id'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let sql = match storage.engine() {
+        Engine::Sqlite => {
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'index' AND name = 'idx_transactions_client_id'"
+        }
+        Engine::MariaDb => {
+            "SELECT COUNT(*) FROM information_schema.statistics \
+             WHERE table_schema = DATABASE() AND index_name = 'idx_transactions_client_id' \
+               AND non_unique = 0"
+        }
+    };
+    let count: i64 = sqlx::query_scalar(sql)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
 
     assert_eq!(
         count, 1,
@@ -625,7 +620,7 @@ async fn transfer_pair_persists_two_rows_with_distinct_client_ids() {
     .await
     .expect("transfer must not violate the client_id index");
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = ?")
         .bind("pair-cid")
         .fetch_one(pool)
         .await
@@ -633,39 +628,12 @@ async fn transfer_pair_persists_two_rows_with_distinct_client_ids() {
     assert_eq!(count, 2, "a transfer must leave exactly two legs");
 
     let distinct: i64 =
-        sqlx::query_scalar("SELECT COUNT(DISTINCT client_id) FROM transactions WHERE pair_id = $1")
+        sqlx::query_scalar("SELECT COUNT(DISTINCT client_id) FROM transactions WHERE pair_id = ?")
             .bind("pair-cid")
             .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(distinct, 2, "the two legs share a client_id");
-}
-
-/// Interest consolidation persists both legs.
-#[tokio::test]
-async fn deposit_interest_pair_persists_two_rows() {
-    let (storage, repo) = setup().await;
-    let pool = storage.pool();
-
-    repo.create_deposit_interest_pair(
-        "dep-cid",
-        "acc-from",
-        "acc-to",
-        date(),
-        1200,
-        888,
-        &Some("interest".to_string()),
-        "u1",
-    )
-    .await
-    .expect("consolidation must not violate the client_id index");
-
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE pair_id = $1")
-        .bind("dep-cid")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(count, 2, "consolidation must leave exactly two legs");
 }
 
 /// A 50-row import inserts 50 rows. One shared `client_id` used to make this
@@ -690,7 +658,7 @@ async fn batch_import_persists_every_row() {
         .expect("import must not violate the client_id index");
     assert_eq!(inserted, 50);
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE account_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE account_id = ?")
         .bind("acc-from")
         .fetch_one(pool)
         .await
@@ -711,7 +679,7 @@ async fn rule_generation_persists_every_row() {
     let pool = storage.pool();
 
     sqlx::query(
-        "INSERT INTO categories (id, key, name, emoji, kind, is_fallback, created_at)
+        "INSERT INTO categories (id, `key`, name, emoji, kind, is_fallback, created_at)
          VALUES ('cat-2', 'test-gen-cat', 'Spese', 'x', 'out', 0, '1970-01-01T00:00:00Z')",
     )
     .execute(pool)
@@ -743,10 +711,70 @@ async fn rule_generation_persists_every_row() {
     .await
     .expect("rule generation must not violate the client_id index");
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE rule_id = $1")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE rule_id = ?")
         .bind("rGen")
         .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(count, 3, "rule generation was rolled back");
+}
+
+/// Insert one row per description on `acc-from` and return their ids.
+async fn seed_rows(storage: &Storage, descriptions: &[&str]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (i, text) in descriptions.iter().enumerate() {
+        let id = format!("row-{i}");
+        sqlx::query(
+            "INSERT INTO transactions
+             (id, client_id, account_id, date, cents, description, created_by, created_at, updated_at)
+             VALUES (?, ?, 'acc-from', '2024-06-15', -100, ?, 'u1', '2024-01-01', '2024-01-01')",
+        )
+        .bind(&id)
+        .bind(&id)
+        .bind(*text)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    ids
+}
+
+/// The bulk writes reach every id, not just the first one.
+#[tokio::test]
+async fn bulk_writes_touch_every_row() {
+    let (storage, repo) = setup().await;
+    let ids = seed_rows(&storage, &["a", "b", "c", "d"]).await;
+
+    let n = repo
+        .bulk_recategorize(&ids[..3], Some("cat-fallback-out"))
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(repo.bulk_delete(&ids[1..]).await.unwrap(), 3);
+    let left = repo.list_all_rows("acc-from").await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].category_id.as_deref(), Some("cat-fallback-out"));
+}
+
+/// The register search ignores case and takes the text literally.
+#[tokio::test]
+async fn register_search_ignores_case_and_wildcards() {
+    let (storage, repo) = setup().await;
+    seed_rows(
+        &storage,
+        &["Sconto 50% negozio", "sconto 500", "A_B", "AxB"],
+    )
+    .await;
+    for (text, expected) in [("SCONTO", 2), ("50%", 1), ("a_b", 1), ("!", 0)] {
+        let filters = RegisterFilters {
+            text: Some(text.into()),
+            ..Default::default()
+        };
+        let rows = repo
+            .list_for_register("acc-from", date(), date(), &filters)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), expected, "{text}");
+    }
 }

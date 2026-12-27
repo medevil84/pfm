@@ -108,7 +108,7 @@ fn now_rfc3339() -> String {
 #[async_trait]
 impl UsersRepo for SqlxAuthRepo {
     async fn get_by_username(&self, username: &str) -> Result<Option<User>, sqlx::Error> {
-        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username = $1");
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(username)
             .fetch_optional(&self.pool)
@@ -117,7 +117,7 @@ impl UsersRepo for SqlxAuthRepo {
     }
 
     async fn get_by_email(&self, email: &str) -> Result<Option<User>, sqlx::Error> {
-        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE email = $1");
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE email = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(email)
             .fetch_optional(&self.pool)
@@ -126,7 +126,7 @@ impl UsersRepo for SqlxAuthRepo {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<User>, sqlx::Error> {
-        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1");
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -135,7 +135,7 @@ impl UsersRepo for SqlxAuthRepo {
     }
 
     async fn touch_last_seen(&self, id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET last_seen_at = $1 WHERE id = $2")
+        sqlx::query("UPDATE users SET last_seen_at = ? WHERE id = ?")
             .bind(now_rfc3339())
             .bind(id)
             .execute(&self.pool)
@@ -144,7 +144,7 @@ impl UsersRepo for SqlxAuthRepo {
     }
 
     async fn update_password_hash(&self, id: &str, hash: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(hash)
             .bind(id)
             .execute(&self.pool)
@@ -175,7 +175,7 @@ impl UsersRepo for SqlxAuthRepo {
         sqlx::query(
             "INSERT INTO users \
              (id, username, email, password_hash, role, active, locale, default_currency, created_at) \
-             VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8)",
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
         )
         .bind(&id)
         .bind(username)
@@ -211,30 +211,30 @@ impl UsersRepo for SqlxAuthRepo {
         default_currency: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE users SET role = $2, active = $3, locale = $4, default_currency = $5 \
-             WHERE id = $1",
+            "UPDATE users SET role = ?, active = ?, locale = ?, default_currency = ? \
+             WHERE id = ?",
         )
-        .bind(id)
         .bind(role)
         .bind(int_bool(active))
         .bind(locale)
         .bind(default_currency)
+        .bind(id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn set_locale(&self, id: &str, locale: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET locale = $2 WHERE id = $1")
-            .bind(id)
+        sqlx::query("UPDATE users SET locale = ? WHERE id = ?")
             .bind(locale)
+            .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
     async fn delete_user(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM users WHERE id = $1")
+        let result = sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -247,7 +247,7 @@ impl PrefsRepo for SqlxAuthRepo {
     async fn get(&self, user_id: &str) -> Result<UserPrefs, sqlx::Error> {
         let row = sqlx::query(
             "SELECT theme, show_sign, privacy, show_m_saldo, empty_days, show_future, rows_above, rows_below, rows_step, holiday_calendar, color_pos, color_neg \
-             FROM user_prefs WHERE user_id = $1",
+             FROM user_prefs WHERE user_id = ?",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -276,7 +276,7 @@ impl PrefsRepo for SqlxAuthRepo {
         ];
         let base = "INSERT INTO user_prefs \
              (user_id, theme, show_sign, privacy, show_m_saldo, empty_days, show_future, rows_above, rows_below, rows_step, holiday_calendar, color_pos, color_neg) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         let sql = format!(
             "{base} {}",
             self.dialect.upsert_suffix("user_id", &update_cols)
@@ -308,7 +308,7 @@ impl AuditRepo for SqlxAuthRepo {
         sqlx::query(
             "INSERT INTO audit_log \
              (id, actor_user_id, impersonated_as_user_id, action, entity, entity_id, ip, user_agent, at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&event.actor_user_id)

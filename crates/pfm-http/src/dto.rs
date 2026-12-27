@@ -1301,8 +1301,6 @@ pub struct ConsolidateResponse {
     pub net_cents: i64,
     pub from: String,
     pub to: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pair_id: Option<String>,
 }
 
 impl From<&pfm_service::DepositInterestOutcome> for ConsolidateResponse {
@@ -1313,7 +1311,6 @@ impl From<&pfm_service::DepositInterestOutcome> for ConsolidateResponse {
             net_cents: o.net_cents,
             from: o.from.format("%Y-%m-%d").to_string(),
             to: o.to.format("%Y-%m-%d").to_string(),
-            pair_id: o.pair_id.clone(),
         }
     }
 }

@@ -82,6 +82,11 @@ impl ApiError {
         )
     }
 
+    /// 429 for anything that is not a login attempt.
+    pub fn rate_limited() -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "errors.rate_limited")
+    }
+
     pub fn conflict(code: &'static str) -> Self {
         Self::new(StatusCode::CONFLICT, code)
     }
@@ -118,7 +123,7 @@ impl From<pfm_service::AuthError> for ApiError {
         match e {
             InvalidCredentials => Self::new(StatusCode::UNAUTHORIZED, "errors.invalid_credentials"),
             AccountInactive => Self::forbidden_from("errors.account_inactive"),
-            Busy => Self::too_many_requests(),
+            Busy => Self::rate_limited(),
             UserNotFound => Self::not_found("errors.user_not_found"),
             IncorrectPassword => Self::bad_request("errors.incorrect_password"),
             Internal(msg) => Self::internal(Some(msg)),

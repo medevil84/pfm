@@ -14,6 +14,7 @@ use crate::dto::{CardChargeDto, CardChargeRequest, CardForecastDto, CardForecast
 use crate::error::ApiError;
 use crate::session::AuthUserId;
 use crate::state::AppState;
+use crate::validate::parse_date;
 
 /// Build the credit-card settlement routes router.
 pub fn card_routes() -> Router<Arc<AppState>> {
@@ -68,11 +69,7 @@ async fn forecast(
     AuthUserId(user_id): AuthUserId,
     Query(q): Query<CardForecastQuery>,
 ) -> Result<Json<Vec<CardForecastDto>>, ApiError> {
-    let parse = |s: &str| {
-        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map_err(|_| ApiError::bad_request("errors.invalid_date"))
-    };
-    let (from, to) = (parse(&q.from)?, parse(&q.to)?);
+    let (from, to) = (parse_date(&q.from)?, parse_date(&q.to)?);
     if from > to {
         return Err(ApiError::bad_request("errors.date_range_order"));
     }

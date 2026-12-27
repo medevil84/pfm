@@ -78,3 +78,11 @@ pub fn can_write(
 ) -> bool {
     actor_role == Role::Admin || actor_id == owner_id || share_level == Some(ShareLevel::Write)
 }
+
+/// Returns `true` if the actor can **delete** the account itself.
+///
+/// Only the owner and admins: a share, even a `Write` one, lets someone work on
+/// the account, not take it away from its owner.
+pub fn can_delete(actor_role: Role, actor_id: &str, owner_id: &str) -> bool {
+    actor_role == Role::Admin || actor_id == owner_id
+}

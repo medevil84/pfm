@@ -378,19 +378,16 @@ async fn main() -> anyhow::Result<()> {
     sqlx::any::install_default_drivers();
     let db_settings = to_db_settings(&config.database);
     let storage = match Storage::connect(&db_settings).await {
-        Ok(storage) => {
-            let migrator = sqlx::migrate!("../../migrations");
-            match storage.migrate(&migrator).await {
-                Ok(()) => {
-                    tracing::info!("database ready");
-                    Some(storage)
-                }
-                Err(err) => {
-                    tracing::error!("database migration failed: {err}");
-                    None
-                }
+        Ok(storage) => match storage.migrate().await {
+            Ok(()) => {
+                tracing::info!("database ready");
+                Some(storage)
             }
-        }
+            Err(err) => {
+                tracing::error!("database migration failed: {err}");
+                None
+            }
+        },
         Err(err) => {
             tracing::error!("database connection failed: {err}");
             None

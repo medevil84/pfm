@@ -144,7 +144,7 @@
   "modal.acct.delete": "Delete account",
   "modal.acct.edit": "Edit account",
   "modal.acct.hint_card": "Movements accumulate and are charged to the backing account on the given day.",
-  "modal.acct.hint_current": "Payment account: counts towards liquidity and net worth.",
+  "modal.acct.hint_current": "Payment account: counts towards liquidity and net worth. If it pays interest enter the gross rate, otherwise leave it empty.",
   "modal.acct.hint_deposit": "Savings account: counts towards net worth, not day-to-day spending.",
   "modal.acct.hint_virtual": "Piggy bank: sets aside part of a real account and can be excluded from the register.",
   "modal.acct.initial_balance": "Initial balance",
